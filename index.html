@@ -7335,7 +7335,7 @@
                       {/* 新規手描き・ドラッグ描画ショートカット（「描く」↔「描画終了」切替＆形状選択） */}
                       <div className={`p-3 rounded-xl border space-y-2.5 transition ${
                         activeTool === 'draw_shape'
-                          ? 'bg-emerald-950/80 border-emerald-400/70 shadow-md'
+                          ? 'bg-emerald-50 border-emerald-400 shadow-md'
                           : 'bg-gradient-to-r from-emerald-950/70 to-sky-950/60 border-emerald-500/35'
                       }`}>
                         <div className="flex items-center justify-between gap-2">
@@ -7355,10 +7355,10 @@
                                 setActiveTool('move');
                                 showToast('図形の描画を終了しました');
                               }}
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] flex items-center gap-1 shrink-0 transition shadow-sm"
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 font-bold text-[11px] flex items-center gap-1 shrink-0 transition shadow-sm"
                             >
-                              <Check className="w-3.5 h-3.5" />
-                              <span>描画終了</span>
+                              <Check className="w-3.5 h-3.5 tarosa-keep-white" />
+                              <span className="tarosa-keep-white">描画終了</span>
                             </button>
                           ) : (
                             <button
