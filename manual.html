@@ -235,7 +235,52 @@
       font-size: 9.5pt;
       color: #7C5B85;
     }
+    .back-bar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: rgba(255, 247, 250, 0.96);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid #F9A8D4;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .back-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 16px;
+      border: none;
+      border-radius: 10px;
+      background: linear-gradient(90deg, #EC4899 0%, #DB2777 60%, #F59E0B 100%);
+      color: #FFFFFF;
+      font-family: inherit;
+      font-size: 10.5pt;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 3px 10px rgba(219, 39, 119, 0.25);
+      text-decoration: none;
+    }
+    .back-btn:hover {
+      filter: brightness(1.06);
+    }
+    .back-bar-title {
+      font-size: 10pt;
+      font-weight: 700;
+      color: #6B4C6E;
+    }
+    .footer-back-wrap {
+      margin-top: 24px;
+      text-align: center;
+    }
+    body.is-embedded .back-bar {
+      display: none;
+    }
     @media print {
+      .back-bar, .footer-back-wrap { display: none !important; }
       body { background: #FFFFFF; }
       .page-wrap {
         margin: 0;
@@ -251,6 +296,10 @@
   </style>
 </head>
 <body>
+  <div class="back-bar" id="manual-back-bar">
+    <button type="button" class="back-btn" onclick="returnToTarosaApp()">← アプリに戻る</button>
+    <span class="back-bar-title">たろさ -タイトルロゴ作成- 操作マニュアル</span>
+  </div>
   <div class="page-wrap">
     <header class="manual-cover">
       <img class="logo" src="./tarosa_logo.png" alt="たろさ -タイトルロゴ作成- ロゴ">
@@ -575,9 +624,36 @@
       </tbody>
     </table>
 
+    <div class="footer-back-wrap">
+      <button type="button" class="back-btn" onclick="returnToTarosaApp()">← アプリに戻る</button>
+    </div>
+
     <footer>
       たろさ -タイトルロゴ作成- 操作マニュアル（HTML版）
     </footer>
   </div>
+  <script>
+    (function () {
+      var isEmbedded = (window.self !== window.top) || (location.search.indexOf('embedded=1') !== -1);
+      if (isEmbedded) {
+        document.body.classList.add('is-embedded');
+      }
+      window.returnToTarosaApp = function () {
+        if (window.self !== window.top) {
+          window.parent.postMessage({ type: 'tarosa-close-manual' }, '*');
+          return;
+        }
+        if (window.opener && !window.opener.closed) {
+          window.close();
+          return;
+        }
+        if (window.history.length > 1) {
+          window.history.back();
+          return;
+        }
+        window.location.href = './index.html';
+      };
+    })();
+  </script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="ja"><head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>たろさ -タイトルロゴ作成-</title>
   <link rel="icon" type="image/png" href="apple-touch-icon.png">
   <!-- Google Fonts（日本語・欧文デザインフォント群） -->
@@ -16,10 +16,26 @@
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <style>
     /* 「たろさ -タイトルロゴ作成-」ポップ＆ハートピンクテーマ */
+    html, body, #root {
+      height: 100vh;
+      height: 100dvh;
+      max-height: 100dvh;
+      width: 100vw;
+      overflow: hidden;
+      overscroll-behavior: none;
+      touch-action: manipulation;
+    }
+    .tarosa-app-shell {
+      height: 100vh;
+      height: 100dvh;
+      max-height: 100dvh;
+      width: 100vw;
+    }
     body.tarosa-theme {
       font-family: "M PLUS Rounded 1c", "Hiragino Maru Gothic ProN", "Hiragino Kaku Gothic ProN", sans-serif;
       background-color: #FFF5F8;
       color: #2D1B3D;
+      -webkit-text-size-adjust: 100%;
     }
 
     /* スクロールバーのピンクポップ最適化 */
@@ -207,6 +223,8 @@
     const LayoutIcon = createIcon(<><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></>);
     const HelpCircleIcon = createIcon(<><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></>);
     const BookOpenIcon = createIcon(<><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></>);
+    const HandIcon = createIcon(<><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.8-5.9-2.2L3.3 17a2 2 0 0 1 2.8-2.8L8 16"/></>);
+    const PaletteIcon = createIcon(<><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></>);
 
     // デフォルトのシステム＆Webデザインフォントプリセット（32書体）
     const DEFAULT_SYSTEM_FONTS = [
@@ -2532,17 +2550,25 @@
       const [savedStamps, setSavedStamps] = useState([]);
       const [toastMsg, setToastMsg] = useState('上部ボタンから画像・文字・図形を追加するか、左下の「ヘルプ」→「サンプルで練習」をお試しください');
       const [showHelpMenu, setShowHelpMenu] = useState(false);
+      const [showManualModal, setShowManualModal] = useState(false);
+      const [showBgMenu, setShowBgMenu] = useState(false);
       const [pendingConfirmAction, setPendingConfirmAction] = useState(null); // 'sample' | 'open' | null
+      const [showAllTextPresets, setShowAllTextPresets] = useState(false);
+      const [showAllShapePresets, setShowAllShapePresets] = useState(false);
 
       const [historyStack, setHistoryStack] = useState([]);
       const [redoStack, setRedoStack] = useState([]);
       const [copiedLayersCount, setCopiedLayersCount] = useState(0);
 
       const viewportCanvasRef = useRef(null);
+      const canvasScrollRef = useRef(null);
       const projectFileInputRef = useRef(null);
+      const toastTimerRef = useRef(null);
       const isDraggingRef = useRef(false);
       const dragMovedRef = useRef(false);
       const dragStartRef = useRef({ x: 0, y: 0 });
+      const handPanRef = useRef(null); // { startX, startY, scrollLeft, scrollTop }
+      const twoFingerPanRef = useRef(null); // { lastX, lastY }
       const transformModeRef = useRef('move');
       const brushEdgeSampleRef = useRef(null);
       const lastBrushPosRef = useRef(null);
@@ -2552,8 +2578,58 @@
       const cursorPosRef = useRef({ x: -999, y: -999, visible: false });
       const stateRef = useRef({});
 
+      // トーストメッセージを4秒後に自動で消去
       const showToast = useCallback((msg) => {
         setToastMsg(msg);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        if (msg) {
+          toastTimerRef.current = setTimeout(() => {
+            setToastMsg('');
+            toastTimerRef.current = null;
+          }, 4000);
+        }
+      }, []);
+
+      // 操作マニュアル（iframe内）からの「アプリに戻る」メッセージを受信してモーダルを閉じる
+      useEffect(() => {
+        const handleManualMessage = (e) => {
+          if (e.data && e.data.type === 'tarosa-close-manual') {
+            setShowManualModal(false);
+          }
+        };
+        window.addEventListener('message', handleManualMessage);
+        return () => window.removeEventListener('message', handleManualMessage);
+      }, []);
+
+      // 初期メッセージも4秒後に自動消去＆iPadのピンチズーム（アプリ全体拡大縮小）を完全無効化
+      useEffect(() => {
+        toastTimerRef.current = setTimeout(() => {
+          setToastMsg('');
+          toastTimerRef.current = null;
+        }, 4000);
+
+        const preventGesture = (e) => e.preventDefault();
+        const preventMultiTouchZoom = (e) => {
+          if (e.touches && e.touches.length >= 2) {
+            e.preventDefault();
+          }
+        };
+        const preventCtrlWheelZoom = (e) => {
+          if (e.ctrlKey || e.metaKey) e.preventDefault();
+        };
+        document.addEventListener('gesturestart', preventGesture, { passive: false });
+        document.addEventListener('gesturechange', preventGesture, { passive: false });
+        document.addEventListener('gestureend', preventGesture, { passive: false });
+        document.addEventListener('touchmove', preventMultiTouchZoom, { passive: false });
+        window.addEventListener('wheel', preventCtrlWheelZoom, { passive: false });
+        return () => {
+          if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+          document.removeEventListener('gesturestart', preventGesture);
+          document.removeEventListener('gesturechange', preventGesture);
+          document.removeEventListener('gestureend', preventGesture);
+          document.removeEventListener('touchmove', preventMultiTouchZoom);
+          window.removeEventListener('wheel', preventCtrlWheelZoom);
+        };
       }, []);
 
       // サンプルプロジェクトを読み込む（ヘルプ→「サンプルで練習」から呼び出し）
@@ -4063,6 +4139,34 @@
       };
 
       const handlePointerDown = (e) => {
+        // 2本指タッチ：どのツールでもキャンバスをパン移動（スクロール）
+        if (e.touches && e.touches.length >= 2) {
+          isDraggingRef.current = false;
+          handPanRef.current = null;
+          drawShapeDraftRef.current = null;
+          const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          twoFingerPanRef.current = { lastX: mx, lastY: my };
+          return;
+        }
+
+        // 手のひらツール：1本指またはマウスドラッグでキャンバスをパン移動
+        if (activeTool === 'hand') {
+          const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+          const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+          const scroller = canvasScrollRef.current;
+          if (scroller) {
+            handPanRef.current = {
+              startX: clientX,
+              startY: clientY,
+              scrollLeft: scroller.scrollLeft,
+              scrollTop: scroller.scrollTop
+            };
+            isDraggingRef.current = true;
+          }
+          return;
+        }
+
         const pt = getCanvasPointFromEvent(e);
 
         // 新規図形描画ツール（フリーハンド＆ドラッグ図形作成）
@@ -4348,6 +4452,33 @@
       };
 
       const handlePointerMove = (e) => {
+        // 2本指ドラッグによるキャンバス移動
+        if (e.touches && e.touches.length >= 2) {
+          const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          const scroller = canvasScrollRef.current;
+          if (twoFingerPanRef.current && scroller) {
+            const dx = mx - twoFingerPanRef.current.lastX;
+            const dy = my - twoFingerPanRef.current.lastY;
+            scroller.scrollLeft -= dx;
+            scroller.scrollTop -= dy;
+          }
+          twoFingerPanRef.current = { lastX: mx, lastY: my };
+          return;
+        }
+
+        // 手のひらツールによるキャンバス移動
+        if (activeTool === 'hand') {
+          if (!handPanRef.current || !canvasScrollRef.current) return;
+          const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+          const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+          const dx = clientX - handPanRef.current.startX;
+          const dy = clientY - handPanRef.current.startY;
+          canvasScrollRef.current.scrollLeft = handPanRef.current.scrollLeft - dx;
+          canvasScrollRef.current.scrollTop = handPanRef.current.scrollTop - dy;
+          return;
+        }
+
         const pt = getCanvasPointFromEvent(e);
         cursorPosRef.current = { x: pt.x, y: pt.y, visible: true };
         if (showRuler) {
@@ -4715,6 +4846,8 @@
       };
 
       const handlePointerUp = () => {
+        twoFingerPanRef.current = null;
+        handPanRef.current = null;
         // 新規図形描画の確定
         if (activeTool === 'draw_shape' && drawShapeDraftRef.current) {
           const draft = drawShapeDraftRef.current;
@@ -5403,7 +5536,7 @@
       };
 
       return (
-        <div className="flex flex-col h-screen w-screen bg-slate-950 text-slate-100 font-sans select-none overflow-hidden">
+        <div className="tarosa-app-shell flex flex-col bg-slate-950 text-slate-100 font-sans select-none overflow-hidden">
           {/* トップヘッダーバー */}
           <header className="tarosa-header h-16 px-4 flex items-center justify-between shrink-0 z-20">
             <div className="flex items-center gap-3">
@@ -5555,11 +5688,11 @@
           {/* メインワークスペース */}
           <div className="flex-1 flex overflow-hidden">
             {/* 左ツールバー */}
-            <aside className="w-16 bg-slate-900 border-r border-slate-800 flex flex-col items-center py-3 gap-2 shrink-0 z-10">
+            <aside className="w-16 bg-slate-900 border-r border-slate-800 flex flex-col items-center py-2.5 gap-1.5 shrink-0 z-10">
               {[
                 { id: 'move', icon: Move, label: '移動・変形' },
+                { id: 'hand', icon: HandIcon, label: '手のひら' },
                 { id: 'draw_shape', icon: PenTool, label: '図形描く' },
-                { id: 'crop', icon: Crop, label: 'トリミング' },
                 { id: 'magic', icon: Wand2, label: '色域クリック消去' },
                 { id: 'eyedropper', icon: Pipette, label: 'スポイト取得' },
                 { id: 'brush_erase', icon: Eraser, label: '精密消去ブラシ' },
@@ -5571,20 +5704,18 @@
                   <button
                     key={tool.id}
                     onClick={() => {
-                      if (tool.id === 'crop') {
-                        startCropMode();
-                        return;
-                      }
                       setCropRect(null);
                       setActiveTool(tool.id);
-                      if (tool.id === 'draw_shape') {
+                      if (tool.id === 'hand') {
+                        showToast('手のひらツール：ドラッグしてキャンバスを自由に動かせます（他のツールでも2本指ドラッグで移動可）');
+                      } else if (tool.id === 'draw_shape') {
                         setRightTab('shape');
-                        showToast('キャンバス上をドラッグして新規図形（手描き・吹き出し・星など）を描けます');
+                        showToast('キャンバス上をドラッグして新規図形を描けます（右パネルの「描画終了」で終了）');
                       } else if (tool.id !== 'move' && activeLayer?.type === 'image') {
                         setRightTab('cutout');
                       }
                     }}
-                    className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition border ${
+                    className={`w-12 h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 transition border ${
                       isSelected
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300 shadow-inner'
                         : 'bg-slate-800/60 border-transparent text-slate-400 hover:bg-slate-800 hover:text-slate-200'
@@ -5597,195 +5728,123 @@
                 );
               })}
 
-              {/* 最下部：ヘルプボタン＆ポップアップメニュー */}
-              <div className="mt-auto relative">
-                <button
-                  onClick={() => setShowHelpMenu(prev => !prev)}
-                  className={`w-12 h-12 rounded-xl flex flex-col items-center justify-center gap-1 transition border ${
-                    showHelpMenu
-                      ? 'bg-sky-500/20 border-sky-400 text-sky-300'
-                      : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-                  }`}
-                  title="ヘルプメニュー（練習サンプル・操作マニュアル・ショートカット一覧）"
-                >
-                  <HelpCircleIcon className="w-4 h-4 text-amber-400" />
-                  <span className="text-[9px] leading-none tracking-tighter">ヘルプ</span>
-                </button>
+              {/* 下部エリア：透過背景切替ボタン（ヘルプの上）＆ヘルプメニュー */}
+              <div className="mt-auto flex flex-col items-center gap-1.5">
+                {/* 透過チェック背景切替ボタン（タップで4項目から選択） */}
+                <div className="relative">
+                  <button
+                    onClick={() => { setShowBgMenu(prev => !prev); setShowHelpMenu(false); }}
+                    className={`w-12 h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 transition border ${
+                      showBgMenu
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                    }`}
+                    title="キャンバスの透過チェック背景を切り替え（市松・黒・白・桃）"
+                  >
+                    <PaletteIcon className="w-4 h-4 text-sky-400" />
+                    <span className="text-[9px] leading-none tracking-tighter">背景</span>
+                  </button>
 
-                {showHelpMenu && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-30"
-                      onClick={() => setShowHelpMenu(false)}
-                    />
-                    <div className="absolute left-14 bottom-0 w-52 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 z-40 text-xs">
-                      <div className="px-3 py-1 text-[10px] font-bold text-slate-400 border-b border-slate-800 mb-1">
-                        ヘルプメニュー
+                  {showBgMenu && (
+                    <>
+                      <div className="fixed inset-0 z-30" onClick={() => setShowBgMenu(false)} />
+                      <div className="absolute left-14 bottom-0 w-44 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 z-40 text-xs">
+                        <div className="px-3 py-1 text-[10px] font-bold text-slate-400 border-b border-slate-800 mb-1">
+                          透過チェック背景
+                        </div>
+                        {[
+                          { id: 'checker', label: '市松模様', swatch: 'repeating-conic-gradient(#cbd5e1 0% 25%, #f8fafc 0% 50%) 50% / 10px 10px' },
+                          { id: 'dark', label: '黒（ダーク）', swatch: '#090D16' },
+                          { id: 'light', label: '白（ホワイト）', swatch: '#FFFFFF' },
+                          { id: 'magenta', label: '桃（フリンジ確認）', swatch: '#EC4899' }
+                        ].map(mode => (
+                          <button
+                            key={mode.id}
+                            onClick={() => {
+                              setBgPreviewMode(mode.id);
+                              setShowBgMenu(false);
+                              showToast(`背景表示を「${mode.label}」に切り替えました`);
+                            }}
+                            className={`w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2 transition ${
+                              bgPreviewMode === mode.id ? 'text-sky-300 font-bold bg-sky-500/15' : 'text-slate-200'
+                            }`}
+                          >
+                            <span
+                              className="w-4 h-4 rounded border border-slate-600 shrink-0"
+                              style={{ background: mode.swatch }}
+                            />
+                            <span>{mode.label}</span>
+                          </button>
+                        ))}
                       </div>
-                      <button
-                        onClick={requestLoadSample}
-                        className="w-full px-3 py-2 text-left hover:bg-slate-800 text-slate-200 flex items-center gap-2 transition"
-                      >
-                        <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
-                        <span>サンプルで練習</span>
-                      </button>
-                      <button
-                        onClick={() => {
-                          setShowHelpMenu(false);
-                          window.open('./manual.html', '_blank', 'noopener');
-                        }}
-                        className="w-full px-3 py-2 text-left hover:bg-slate-800 text-slate-200 flex items-center gap-2 transition"
-                      >
-                        <BookOpenIcon className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <span>操作マニュアル</span>
-                      </button>
-                      <button
-                        onClick={() => {
-                          setShowHelpMenu(false);
-                          setShowShortcutsModal(true);
-                        }}
-                        className="w-full px-3 py-2 text-left hover:bg-slate-800 text-slate-200 flex items-center gap-2 transition"
-                      >
-                        <Keyboard className="w-4 h-4 text-amber-400 shrink-0" />
-                        <span>ショートカット操作一覧</span>
-                      </button>
-                    </div>
-                  </>
-                )}
+                    </>
+                  )}
+                </div>
+
+                {/* 最下部：ヘルプボタン＆ポップアップメニュー */}
+                <div className="relative">
+                  <button
+                    onClick={() => { setShowHelpMenu(prev => !prev); setShowBgMenu(false); }}
+                    className={`w-12 h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 transition border ${
+                      showHelpMenu
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : 'bg-slate-800/60 border-slate-700/80 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                    }`}
+                    title="ヘルプメニュー（練習サンプル・操作マニュアル・ショートカット一覧）"
+                  >
+                    <HelpCircleIcon className="w-4 h-4 text-amber-400" />
+                    <span className="text-[9px] leading-none tracking-tighter">ヘルプ</span>
+                  </button>
+
+                  {showHelpMenu && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-30"
+                        onClick={() => setShowHelpMenu(false)}
+                      />
+                      <div className="absolute left-14 bottom-0 w-52 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 z-40 text-xs">
+                        <div className="px-3 py-1 text-[10px] font-bold text-slate-400 border-b border-slate-800 mb-1">
+                          ヘルプメニュー
+                        </div>
+                        <button
+                          onClick={requestLoadSample}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-800 text-slate-200 flex items-center gap-2 transition"
+                        >
+                          <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+                          <span>サンプルで練習</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setShowHelpMenu(false);
+                            setShowManualModal(true);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-800 text-slate-200 flex items-center gap-2 transition"
+                        >
+                          <BookOpenIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                          <span>操作マニュアル</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setShowHelpMenu(false);
+                            setShowShortcutsModal(true);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-slate-800 text-slate-200 flex items-center gap-2 transition"
+                        >
+                          <Keyboard className="w-4 h-4 text-amber-400 shrink-0" />
+                          <span>ショートカット操作一覧</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
             </aside>
 
             {/* 中央：キャンバスビューポート＆下部アセットトレイ */}
-            <main className="flex-1 flex flex-col bg-slate-950 relative overflow-hidden">
-              {/* 新規図形描画コントロールバー（図形描画モード中のみ表示） */}
-              {activeTool === 'draw_shape' && (
-                <div className="h-11 bg-emerald-950/90 border-b border-emerald-500/40 px-4 flex items-center justify-between text-xs shrink-0 z-10">
-                  <div className="flex items-center gap-2 overflow-x-auto">
-                    <PenTool className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span className="font-semibold text-emerald-200 shrink-0">新規描画形状:</span>
-                    <div className="flex items-center gap-1 bg-slate-900/80 p-0.5 rounded-lg border border-emerald-500/30">
-                      {[
-                        { id: 'freehand', label: '✏️ 手描き自由形' },
-                        { id: 'rect', label: '▭ 角丸枠' },
-                        { id: 'ellipse', label: '◯ 楕円' },
-                        { id: 'star', label: '✴️ トゲ星' },
-                        { id: 'speech_round', label: '💬 丸吹き出し' },
-                        { id: 'speech_shout', label: '💥 叫び吹き出し' },
-                        { id: 'arrow_banner', label: '➡️ 矢印帯' }
-                      ].map(m => (
-                        <button
-                          key={m.id}
-                          onClick={() => setDrawShapeMode(m.id)}
-                          className={`px-2 py-1 rounded text-[11px] transition shrink-0 ${
-                            drawShapeMode === m.id
-                              ? 'bg-emerald-500 text-slate-950 font-bold'
-                              : 'text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setActiveTool('move')}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1 transition shrink-0"
-                  >
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>描画終了</span>
-                  </button>
-                </div>
-              )}
-
-              {/* トリミング専用コントロールバー（トリミングモード中のみ表示） */}
-              {activeTool === 'crop' && (
-                <div className="h-11 bg-sky-950/90 border-b border-sky-500/40 px-4 flex items-center justify-between text-xs shrink-0 z-10">
-                  <div className="flex items-center gap-2">
-                    <Crop className="w-4 h-4 text-sky-400" />
-                    <span className="font-semibold text-sky-200">トリミング比率:</span>
-                    <div className="flex items-center gap-1 bg-slate-900/80 p-0.5 rounded-lg border border-sky-500/30">
-                      {[
-                        { id: 'free', label: '自由' },
-                        { id: '1:1', label: '1:1 (正方形)' },
-                        { id: '16:9', label: '16:9' },
-                        { id: '4:3', label: '4:3' },
-                        { id: '3:2', label: '3:2' }
-                      ].map(r => (
-                        <button
-                          key={r.id}
-                          onClick={() => {
-                            setCropAspectRatio(r.id);
-                            if (cropRect && r.id !== 'free') {
-                              const map = { '1:1': 1, '16:9': 16 / 9, '4:3': 4 / 3, '3:2': 3 / 2 };
-                              const newH = Math.min(canvasSize.height - cropRect.y, Math.round(cropRect.w / map[r.id]));
-                              setCropRect({ ...cropRect, h: Math.max(16, newH) });
-                            }
-                          }}
-                          className={`px-2 py-1 rounded text-[11px] transition ${
-                            cropAspectRatio === r.id
-                              ? 'bg-sky-500 text-white font-semibold'
-                              : 'text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {r.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={handleApplyLayerCrop}
-                      disabled={!activeLayer || activeLayer.type !== 'image'}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 text-white font-semibold flex items-center gap-1 transition"
-                      title="選択中の画像レイヤーだけをこの枠で切り抜きます"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>選択画像レイヤーをトリミング</span>
-                    </button>
-                    <button
-                      onClick={handleApplyCanvasCrop}
-                      className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold flex items-center gap-1 transition"
-                      title="キャンバス全体のサイズをこの枠に合わせて切り抜きます"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>キャンバス全体をトリミング</span>
-                    </button>
-                    <button
-                      onClick={() => { setCropRect(null); setActiveTool('move'); }}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 flex items-center gap-1 transition"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>キャンセル</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* キャンバス上部サブバー */}
-              <div className="h-10 bg-slate-900/90 border-b border-slate-800 px-3 flex items-center justify-between gap-2 text-xs shrink-0 overflow-x-auto">
-                <div className="flex items-center gap-2 shrink-0">
-                  <div className="flex items-center gap-0.5 bg-slate-800 p-0.5 rounded-lg border border-slate-700" title="透過チェック背景">
-                    {[
-                      { id: 'checker', label: '市松' },
-                      { id: 'dark', label: '黒' },
-                      { id: 'light', label: '白' },
-                      { id: 'magenta', label: '桃' }
-                    ].map(mode => (
-                      <button
-                        key={mode.id}
-                        onClick={() => setBgPreviewMode(mode.id)}
-                        className={`px-2 py-1 rounded-md text-[10px] transition ${
-                          bgPreviewMode === mode.id
-                            ? 'bg-sky-500 text-white font-semibold'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {mode.label}
-                      </button>
-                    ))}
-                  </div>
-
+            <main className="flex-1 flex flex-col bg-slate-950 relative overflow-hidden min-w-0">
+              {/* キャンバス上部サブバー（グリッド・吸着・ルーラー・表示倍率のみスッキリ配置） */}
+              <div className="h-10 bg-slate-900/90 border-b border-slate-800 px-3 flex items-center justify-between gap-2 text-xs shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   {/* グリッド・吸着・ルーラー切替 */}
                   <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded-lg border border-slate-700">
                     <button
@@ -5840,75 +5899,6 @@
                     </button>
                   </div>
                 </div>
-
-                {activeLayer && (() => {
-                  const { sx, sy } = getLayerScale(activeLayer);
-                  return (
-                    <div className="hidden lg:flex items-center gap-3 text-slate-300">
-                      <div className="flex items-center gap-1.5" title="横幅の拡大率（アスペクト比変更）">
-                        <span className="text-slate-400 text-[11px]">横X:</span>
-                        <input
-                          type="range"
-                          min="0.1"
-                          max="3.0"
-                          step="0.02"
-                          value={sx}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: val, scaleY: l.scaleY ?? l.scale ?? 1 } : l));
-                          }}
-                          className="w-16 accent-cyan-400"
-                        />
-                        <span className="w-9 text-right font-mono text-[10px] text-cyan-300">{Math.round(sx * 100)}%</span>
-                      </div>
-                      <div className="flex items-center gap-1.5" title="縦幅の拡大率（アスペクト比変更）">
-                        <span className="text-slate-400 text-[11px]">縦Y:</span>
-                        <input
-                          type="range"
-                          min="0.1"
-                          max="3.0"
-                          step="0.02"
-                          value={sy}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: l.scaleX ?? l.scale ?? 1, scaleY: val } : l));
-                          }}
-                          className="w-16 accent-cyan-400"
-                        />
-                        <span className="w-9 text-right font-mono text-[10px] text-cyan-300">{Math.round(sy * 100)}%</span>
-                      </div>
-                      {Math.abs(sx - sy) > 0.01 && (
-                        <button
-                          onClick={() => {
-                            pushHistoryState();
-                            const avg = Number(((sx + sy) / 2).toFixed(2));
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scale: avg, scaleX: avg, scaleY: avg } : l));
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300"
-                          title="縦横比を元に戻す"
-                        >
-                          比率戻す
-                        </button>
-                      )}
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-slate-400 text-[11px]">回転:</span>
-                        <input
-                          type="range"
-                          min="-180"
-                          max="180"
-                          step="1"
-                          value={activeLayer.rotation || 0}
-                          onChange={(e) => {
-                            const val = parseInt(e.target.value, 10);
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, rotation: val } : l));
-                          }}
-                          className="w-16 accent-sky-400"
-                        />
-                        <span className="w-8 text-right font-mono text-[10px]">{activeLayer.rotation || 0}°</span>
-                      </div>
-                    </div>
-                  );
-                })()}
 
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
@@ -5992,8 +5982,118 @@
                 </div>
               </div>
 
-              {/* キャンバス描画エリア（高倍率でも全端までスクロール可能なm-autoレイアウト＋ルーラー対応） */}
-              <div className="tarosa-canvas-bg flex-1 flex overflow-auto p-8 relative">
+              {/* キャンバス領域ラッパー（フローティング操作バー＆トーストをスクロール外で固定配置） */}
+              <div className="flex-1 relative min-h-0 flex flex-col overflow-hidden">
+                {/* 選択中オブジェクト用フローティングバー（選択時のみキャンバス上端に表示・選択解除で非表示） */}
+                {activeLayer && (() => {
+                  const { sx, sy } = getLayerScale(activeLayer);
+                  return (
+                    <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 max-w-[96%] bg-slate-900/95 border border-pink-300/90 rounded-xl shadow-xl px-3 py-1.5 backdrop-blur-md flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-slate-300 text-xs">
+                      <div className="flex items-center gap-1" title="横幅の拡大率（アスペクト比変更）">
+                        <span className="text-slate-400 text-[10px] font-semibold">横X</span>
+                        <input
+                          type="range"
+                          min="0.1"
+                          max="3.0"
+                          step="0.02"
+                          value={sx}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: val, scaleY: l.scaleY ?? l.scale ?? 1 } : l));
+                          }}
+                          className="w-16 accent-cyan-400"
+                        />
+                        <span className="w-8 text-right font-mono text-[10px] text-cyan-300">{Math.round(sx * 100)}%</span>
+                      </div>
+                      <div className="flex items-center gap-1" title="縦幅の拡大率（アスペクト比変更）">
+                        <span className="text-slate-400 text-[10px] font-semibold">縦Y</span>
+                        <input
+                          type="range"
+                          min="0.1"
+                          max="3.0"
+                          step="0.02"
+                          value={sy}
+                          onChange={(e) => {
+                            const val = parseFloat(e.target.value);
+                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: l.scaleX ?? l.scale ?? 1, scaleY: val } : l));
+                          }}
+                          className="w-16 accent-cyan-400"
+                        />
+                        <span className="w-8 text-right font-mono text-[10px] text-cyan-300">{Math.round(sy * 100)}%</span>
+                      </div>
+                      {Math.abs(sx - sy) > 0.01 && (
+                        <button
+                          onClick={() => {
+                            pushHistoryState();
+                            const avg = Number(((sx + sy) / 2).toFixed(2));
+                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scale: avg, scaleX: avg, scaleY: avg } : l));
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 shrink-0"
+                          title="縦横比を元に戻す"
+                        >
+                          比率戻す
+                        </button>
+                      )}
+                      <div className="flex items-center gap-1" title="回転角度">
+                        <span className="text-slate-400 text-[10px] font-semibold">回転</span>
+                        <input
+                          type="range"
+                          min="-180"
+                          max="180"
+                          step="1"
+                          value={activeLayer.rotation || 0}
+                          onChange={(e) => {
+                            const val = parseInt(e.target.value, 10);
+                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, rotation: val } : l));
+                          }}
+                          className="w-16 accent-sky-400"
+                        />
+                        <span className="w-8 text-right font-mono text-[10px]">{activeLayer.rotation || 0}°</span>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setSelectedLayerId(null);
+                          setSelectedLayerIds([]);
+                        }}
+                        className="p-0.5 rounded-md hover:bg-slate-800 text-slate-400 hover:text-rose-500 transition"
+                        title="オブジェクトの選択を解除"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {/* キャンバス描画エリア（1本指ドラッグによる意図しないスクロールを防止し、手のひらツール or 2本指ドラッグのみで移動） */}
+                <div
+                  ref={canvasScrollRef}
+                  style={{ touchAction: 'none' }}
+                  onMouseDown={(e) => {
+                    if (e.target === viewportCanvasRef.current) return;
+                    if (activeTool === 'hand') handlePointerDown(e);
+                  }}
+                  onMouseMove={(e) => {
+                    if (e.target === viewportCanvasRef.current) return;
+                    if (handPanRef.current.active) handlePointerMove(e);
+                  }}
+                  onMouseUp={(e) => {
+                    if (e.target === viewportCanvasRef.current) return;
+                    if (handPanRef.current.active) handlePointerUp(e);
+                  }}
+                  onTouchStart={(e) => {
+                    if (e.target === viewportCanvasRef.current) return;
+                    if (activeTool === 'hand' || (e.touches && e.touches.length === 2)) handlePointerDown(e);
+                  }}
+                  onTouchMove={(e) => {
+                    if (e.target === viewportCanvasRef.current) return;
+                    if (handPanRef.current.active || twoFingerPanRef.current.active) handlePointerMove(e);
+                  }}
+                  onTouchEnd={(e) => {
+                    if (e.target === viewportCanvasRef.current) return;
+                    if (handPanRef.current.active || twoFingerPanRef.current.active) handlePointerUp(e);
+                  }}
+                  className={`tarosa-canvas-bg flex-1 flex overflow-auto p-8 relative ${activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                >
                 <div
                   style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}
                   className="inline-flex flex-col shrink-0 m-auto"
@@ -6111,9 +6211,11 @@
                         onTouchMove={handlePointerMove}
                         onTouchEnd={handlePointerUp}
                         className={`w-full h-full block ${
-                          activeTool === 'move'
+                          activeTool === 'hand'
+                            ? 'cursor-grab active:cursor-grabbing'
+                            : activeTool === 'move'
                             ? 'cursor-move'
-                            : activeTool === 'crop' || activeTool === 'draw_shape' || activeTool === 'eyedropper' || activeTool === 'magic'
+                            : activeTool === 'draw_shape' || activeTool === 'eyedropper' || activeTool === 'magic'
                             ? 'cursor-crosshair'
                             : 'cursor-none'
                         }`}
@@ -6121,54 +6223,57 @@
                     </div>
                   </div>
                 </div>
+              </div>
 
+                {/* トースト通知（スクロール領域外で画面下部に位置固定・4秒後自動消去） */}
                 {toastMsg && (
-                  <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border border-slate-700/90 text-slate-200 px-4 py-2 rounded-full shadow-xl text-xs flex items-center gap-2 backdrop-blur-md pointer-events-none">
+                  <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[92%] bg-slate-900/95 border border-slate-700/90 text-slate-200 px-4 py-2 rounded-full shadow-xl text-xs flex items-center gap-2 backdrop-blur-md pointer-events-none">
                     <Sparkles className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span>{toastMsg}</span>
+                    <span className="truncate">{toastMsg}</span>
                   </div>
                 )}
               </div>
 
-              {/* 下部：マイ素材スタンプ・トレイ */}
-              <div className="h-20 bg-slate-900 border-t border-slate-800 px-4 flex items-center gap-4 shrink-0">
-                <div className="flex flex-col justify-center shrink-0">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-                    <Bookmark className="w-3.5 h-3.5 text-amber-400" />
-                    <span>マイ素材スタンプ置き場</span>
+              {/* 下部：マイ素材スタンプ・トレイ（iPadでもスタンプが複数見やすく並ぶ省スペース設計） */}
+              <div className="h-[74px] bg-slate-900 border-t border-slate-800 px-2.5 flex items-center gap-2 shrink-0">
+                <div className="flex flex-col justify-center gap-1 shrink-0 w-[124px]">
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-1 text-[11px] font-bold text-slate-200 truncate">
+                      <Bookmark className="w-3 h-3 text-amber-400 shrink-0" />
+                      <span className="truncate">スタンプ</span>
+                    </div>
+                    {savedStamps.length > 0 && (
+                      <button
+                        onClick={() => {
+                          setSavedStamps([]);
+                          showToast('マイ素材スタンプ置き場をすべて空にしました');
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[9px] font-semibold flex items-center gap-0.5 shrink-0 transition"
+                        title="登録済みのスタンプをすべて削除"
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                        <span>全消</span>
+                      </button>
+                    )}
                   </div>
-                  <p className="text-[10px] text-slate-400">
-                    加工した被写体や文字を画像化してストック・再利用
-                  </p>
+                  <button
+                    onClick={handleSaveLayerAsStamp}
+                    disabled={!activeLayer}
+                    className="w-full px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-[10px] font-semibold flex items-center justify-center gap-1 shrink-0 transition disabled:opacity-30"
+                    title="現在選択中のレイヤーを透過PNGスタンプとして登録"
+                  >
+                    <Copy className="w-3 h-3 shrink-0" />
+                    <span>＋スタンプ化</span>
+                  </button>
                 </div>
 
-                <button
-                  onClick={handleSaveLayerAsStamp}
-                  disabled={!activeLayer}
-                  className="px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1.5 shrink-0 transition disabled:opacity-30"
+                <div
+                  className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto py-1"
+                  style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-x' }}
                 >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>現在のレイヤーをスタンプ化</span>
-                </button>
-
-                {savedStamps.length > 0 && (
-                  <button
-                    onClick={() => {
-                      setSavedStamps([]);
-                      showToast('マイ素材スタンプ置き場をすべて空にしました');
-                    }}
-                    className="px-2.5 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[11px] font-medium flex items-center gap-1 shrink-0 transition"
-                    title="登録済みのスタンプをすべて削除"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>全消去</span>
-                  </button>
-                )}
-
-                <div className="flex-1 flex items-center gap-2 overflow-x-auto py-1">
                   {savedStamps.length === 0 ? (
-                    <span className="text-xs text-slate-500 italic">
-                      まだストックはありません。「現在のレイヤーをスタンプ化」を押すとここに透過PNG部品として保存されます。
+                    <span className="text-[11px] text-slate-500 italic truncate">
+                      「＋スタンプ化」で選択中レイヤーをここにストックできます
                     </span>
                   ) : (
                     savedStamps.map(st => (
@@ -6178,11 +6283,11 @@
                       >
                         <button
                           onClick={() => handleInsertStamp(st)}
-                          className="h-full pl-2.5 pr-7 flex items-center gap-2"
+                          className="h-full pl-2 pr-6 flex items-center gap-1.5"
                           title="クリックしてキャンバスにスタンプ配置"
                         >
-                          <img src={st.dataUrl} alt={st.name} className="h-10 w-10 object-contain" />
-                          <span className="text-[11px] text-slate-300 max-w-[90px] truncate">{st.name}</span>
+                          <img src={st.dataUrl} alt={st.name} className="h-10 w-10 object-contain shrink-0" />
+                          <span className="text-[10px] text-slate-300 max-w-[68px] truncate">{st.name}</span>
                         </button>
                         <button
                           onClick={(e) => {
@@ -6234,8 +6339,11 @@
                   })}
                 </div>
 
-                {/* タブの中身 */}
-                <div className="flex-1 overflow-y-auto p-4 space-y-5 text-xs">
+                {/* タブの中身（入れ子スクロールを排し、1本の縦スクロールでiPadでも快適に操作） */}
+                <div
+                  className="flex-1 overflow-y-auto p-4 space-y-5 text-xs"
+                  style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+                >
                   {rightTab === 'cutout' && (
                     <>
                       {activeLayer?.type !== 'image' ? (
@@ -6633,13 +6741,13 @@
                               className="w-full rounded-lg bg-slate-950 border border-slate-700 p-2 text-sm text-white focus:border-sky-400 focus:outline-none"
                             />
 
-                            <div className="space-y-1.5">
+                            <div className="space-y-2">
                               <div className="flex items-center justify-between">
                                 <span className="text-slate-300 font-medium">ワンクリック・スタイルプリセット</span>
                                 <span className="text-[10px] text-amber-400 font-semibold">{TEXT_STYLE_PRESETS.length}種類</span>
                               </div>
-                              <div className="grid grid-cols-2 gap-1.5 max-h-56 overflow-y-auto pr-1">
-                                {TEXT_STYLE_PRESETS.map(preset => (
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {(showAllTextPresets ? TEXT_STYLE_PRESETS : TEXT_STYLE_PRESETS.slice(0, 6)).map(preset => (
                                   <button
                                     key={preset.id}
                                     onClick={() => {
@@ -6661,6 +6769,14 @@
                                   </button>
                                 ))}
                               </div>
+                              {TEXT_STYLE_PRESETS.length > 6 && (
+                                <button
+                                  onClick={() => setShowAllTextPresets(v => !v)}
+                                  className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-sky-400 transition"
+                                >
+                                  {showAllTextPresets ? '▲ スタイル一覧を折りたたむ' : `▼ すべてのスタイルを表示（全${TEXT_STYLE_PRESETS.length}種類）`}
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -6814,7 +6930,7 @@
                                 ) : (
                                   <div className="space-y-1.5">
                                     <div className="text-[10px] text-slate-400">キャンバス内の画像レイヤーからくり抜く:</div>
-                                    <div className="space-y-1 max-h-32 overflow-y-auto pr-0.5">
+                                    <div className="space-y-1">
                                       {layers.filter(l => l.type === 'image').map(imgLayer => (
                                         <div key={imgLayer.id} className="flex items-center gap-1">
                                           <button
@@ -7216,25 +7332,79 @@
 
                   {rightTab === 'shape' && (
                     <div className="space-y-4">
-                      {/* 新規手描き・ドラッグ描画ショートカット */}
-                      <div className="p-3 rounded-xl bg-gradient-to-r from-emerald-950/70 to-sky-950/60 border border-emerald-500/35 flex items-center justify-between gap-2">
-                        <div>
-                          <div className="font-semibold text-emerald-200">キャンバス上に新規図形を描く</div>
-                          <div className="text-[10px] text-slate-300">手描き自由形や吹き出し・星をドラッグ作成</div>
+                      {/* 新規手描き・ドラッグ描画ショートカット（「描く」↔「描画終了」切替＆形状選択） */}
+                      <div className={`p-3 rounded-xl border space-y-2.5 transition ${
+                        activeTool === 'draw_shape'
+                          ? 'bg-emerald-950/80 border-emerald-400/70 shadow-md'
+                          : 'bg-gradient-to-r from-emerald-950/70 to-sky-950/60 border-emerald-500/35'
+                      }`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-emerald-200">
+                              {activeTool === 'draw_shape' ? '新規図形を描画中' : 'キャンバス上に新規図形を描く'}
+                            </div>
+                            <div className="text-[10px] text-slate-300">
+                              {activeTool === 'draw_shape'
+                                ? '下の形状を選び、キャンバス上をドラッグして描画'
+                                : '手描き自由形や吹き出し・星をドラッグ作成'}
+                            </div>
+                          </div>
+                          {activeTool === 'draw_shape' ? (
+                            <button
+                              onClick={() => {
+                                setActiveTool('move');
+                                showToast('図形の描画を終了しました');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] flex items-center gap-1 shrink-0 transition shadow-sm"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>描画終了</span>
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                setActiveTool('draw_shape');
+                                showToast('キャンバス上をドラッグして新規図形を描けます');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] flex items-center gap-1 shrink-0 transition"
+                            >
+                              <PenTool className="w-3.5 h-3.5" />
+                              <span>描く</span>
+                            </button>
+                          )}
                         </div>
-                        <button
-                          onClick={() => {
-                            setActiveTool('draw_shape');
-                            showToast('キャンバス上をドラッグして新規図形を描けます');
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] flex items-center gap-1 shrink-0 transition"
-                        >
-                          <PenTool className="w-3.5 h-3.5" />
-                          <span>描く</span>
-                        </button>
+
+                        {activeTool === 'draw_shape' && (
+                          <div className="pt-2 border-t border-emerald-500/30 space-y-1.5">
+                            <div className="text-[10px] font-semibold text-emerald-300">描画する形状を選択:</div>
+                            <div className="grid grid-cols-2 gap-1">
+                              {[
+                                { id: 'freehand', label: '✏️ 手描き自由形' },
+                                { id: 'rect', label: '▭ 角丸枠' },
+                                { id: 'ellipse', label: '◯ 楕円' },
+                                { id: 'star', label: '✴️ トゲ星' },
+                                { id: 'speech_round', label: '💬 丸吹き出し' },
+                                { id: 'speech_shout', label: '💥 叫び吹き出し' },
+                                { id: 'arrow_banner', label: '➡️ 矢印帯' }
+                              ].map(m => (
+                                <button
+                                  key={m.id}
+                                  onClick={() => setDrawShapeMode(m.id)}
+                                  className={`px-2 py-1.5 rounded-lg text-[10px] text-left border transition ${
+                                    drawShapeMode === m.id
+                                      ? 'bg-emerald-500 border-emerald-400 text-slate-950 font-bold'
+                                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                                  }`}
+                                >
+                                  {m.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
-                      {/* 24種装飾図形プリセット一覧 */}
+                      {/* 24種装飾図形プリセット一覧（入れ子スクロールなし・展開トグル方式） */}
                       <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-2.5">
                         <div className="flex items-center justify-between">
                           <span className="font-semibold text-slate-200">装飾図形プリセット（全{SHAPE_PRESETS.length}種）</span>
@@ -7261,21 +7431,36 @@
                           ))}
                         </div>
 
-                        <div className="grid grid-cols-2 gap-1.5 max-h-60 overflow-y-auto pr-1">
-                          {SHAPE_PRESETS
-                            .filter(p => shapeCategory === 'すべて' || p.category === shapeCategory)
-                            .map(preset => (
-                              <button
-                                key={preset.id}
-                                onClick={() => handleAddShapeLayer(preset, { behindActiveText: activeLayer?.type === 'text' })}
-                                className="px-2 py-2 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-700 text-left text-[11px] text-slate-200 flex items-center gap-1.5 min-w-0 transition"
-                                title={preset.name}
-                              >
-                                <span className="text-sm shrink-0">{preset.icon}</span>
-                                <span className="truncate">{preset.name}</span>
-                              </button>
-                            ))}
-                        </div>
+                        {(() => {
+                          const filteredShapes = SHAPE_PRESETS.filter(p => shapeCategory === 'すべて' || p.category === shapeCategory);
+                          const needToggle = shapeCategory === 'すべて' && filteredShapes.length > 8;
+                          const visibleShapes = (needToggle && !showAllShapePresets) ? filteredShapes.slice(0, 8) : filteredShapes;
+                          return (
+                            <>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {visibleShapes.map(preset => (
+                                  <button
+                                    key={preset.id}
+                                    onClick={() => handleAddShapeLayer(preset, { behindActiveText: activeLayer?.type === 'text' })}
+                                    className="px-2 py-2 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-700 text-left text-[11px] text-slate-200 flex items-center gap-1.5 min-w-0 transition"
+                                    title={preset.name}
+                                  >
+                                    <span className="text-sm shrink-0">{preset.icon}</span>
+                                    <span className="truncate">{preset.name}</span>
+                                  </button>
+                                ))}
+                              </div>
+                              {needToggle && (
+                                <button
+                                  onClick={() => setShowAllShapePresets(v => !v)}
+                                  className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-sky-400 transition"
+                                >
+                                  {showAllShapePresets ? '▲ 図形一覧を折りたたむ' : `▼ すべての図形を表示（全${filteredShapes.length}種）`}
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
 
                       {/* 選択中の図形レイヤーのカスタマイズ */}
@@ -8336,6 +8521,45 @@
                     <span className="tarosa-keep-white">設定を適用</span>
                   </button>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* 操作マニュアル全画面オーバーレイ（ページ遷移しないため制作中の作品や画面状態が100%保持される） */}
+          {showManualModal && (
+            <div
+              className="fixed inset-0 z-50 flex flex-col bg-white"
+              style={{ height: '100dvh', maxHeight: '100dvh' }}
+            >
+              <div className="h-12 bg-slate-900 border-b border-pink-300/80 px-3 flex items-center justify-between gap-2 shrink-0 shadow-sm">
+                <button
+                  onClick={() => setShowManualModal(false)}
+                  className="tarosa-cta px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-md transition shrink-0"
+                >
+                  <span className="tarosa-keep-white">← アプリに戻る</span>
+                </button>
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200 truncate">
+                  <BookOpenIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="truncate">たろさ -タイトルロゴ作成- 操作マニュアル</span>
+                </div>
+                <button
+                  onClick={() => setShowManualModal(false)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs flex items-center gap-1 shrink-0 transition"
+                  title="操作マニュアルを閉じて作業画面に戻る"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>閉じる</span>
+                </button>
+              </div>
+              <div
+                className="flex-1 min-h-0 w-full overflow-hidden bg-[#FFF7FA]"
+                style={{ WebkitOverflowScrolling: 'touch' }}
+              >
+                <iframe
+                  src="./manual.html?embedded=1"
+                  title="たろさ 操作マニュアル"
+                  className="w-full h-full border-0 block"
+                />
               </div>
             </div>
           )}
