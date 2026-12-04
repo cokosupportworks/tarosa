@@ -3,6 +3,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>たろさ -タイトルロゴ作成-</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
   <link rel="icon" type="image/png" href="apple-touch-icon.png">
   <!-- Google Fonts（日本語・欧文デザインフォント群） -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -2128,21 +2130,105 @@
       const maxX = sw - 1;
       const maxY = sh - 1;
 
+      // 自由メッシュ有効時は、順写像のバウンディングボックスを事前計算して範囲外の計算を高速スキップ
+      let meshMinU = 0, meshMaxU = 1, meshMinV = 0, meshMaxV = 1;
+      if (useMesh) {
+        meshMinU = Infinity; meshMaxU = -Infinity;
+        meshMinV = Infinity; meshMaxV = -Infinity;
+        for (let gj = 0; gj <= 16; gj++) {
+          const tv = gj / 16;
+          for (let gi = 0; gi <= 16; gi++) {
+            const tu = gi / 16;
+            const [ddx, ddy] = evalMeshDisplacement(tu, tv, offsets);
+            const fu = tu + ddx;
+            const fv = tv + ddy;
+            if (fu < meshMinU) meshMinU = fu;
+            if (fu > meshMaxU) meshMaxU = fu;
+            if (fv < meshMinV) meshMinV = fv;
+            if (fv > meshMaxV) meshMaxV = fv;
+          }
+        }
+        meshMinU -= 0.03; meshMaxU += 0.03;
+        meshMinV -= 0.03; meshMaxV += 0.03;
+      }
+
       for (let oy = 0; oy < outH; oy++) {
         const v0 = (oy - padY) * invSh;
+        if (useMesh && (v0 < meshMinV || v0 > meshMaxV)) continue;
         const rowOffset = oy * outW;
         for (let ox = 0; ox < outW; ox++) {
           let u = (ox - padX) * invSw;
           let v = v0;
 
-          // ① 自由メッシュ・ワープ逆写像（2回固定点反復で制御点へ正確に追従）
+          // ① 自由メッシュ・ワープ逆写像（2Dニュートン法＋順写像残差検証で範囲外ゴーストを完全防止）
           if (useMesh) {
-            let su = u, sv = v;
-            for (let iter = 0; iter < 2; iter++) {
-              const [ddx, ddy] = evalMeshDisplacement(su, sv, offsets);
-              su = u - ddx;
-              sv = v - ddy;
+            if (u < meshMinU || u > meshMaxU) continue;
+            let su = u < 0 ? 0 : (u > 1 ? 1 : u);
+            let sv = v < 0 ? 0 : (v > 1 ? 1 : v);
+            let converged = false;
+
+            for (let iter = 0; iter < 6; iter++) {
+              const lu0 = 2 * (su - 0.5) * (su - 1);
+              const lu1 = -4 * su * (su - 1);
+              const lu2 = 2 * su * (su - 0.5);
+              const lv0 = 2 * (sv - 0.5) * (sv - 1);
+              const lv1 = -4 * sv * (sv - 1);
+              const lv2 = 2 * sv * (sv - 0.5);
+
+              const dlu0 = 4 * su - 3;
+              const dlu1 = -8 * su + 4;
+              const dlu2 = 4 * su - 1;
+              const dlv0 = 4 * sv - 3;
+              const dlv1 = -8 * sv + 4;
+              const dlv2 = 4 * sv - 1;
+
+              const lus = [lu0, lu1, lu2];
+              const lvs = [lv0, lv1, lv2];
+              const dlus = [dlu0, dlu1, dlu2];
+              const dlvs = [dlv0, dlv1, dlv2];
+
+              let fxm = su, fym = sv;
+              let j00 = 1, j01 = 0, j10 = 0, j11 = 1;
+              for (let j = 0; j < 3; j++) {
+                const wv = lvs[j], dwv = dlvs[j];
+                const row = j * 3;
+                for (let i = 0; i < 3; i++) {
+                  const wu = lus[i], dwu = dlus[i];
+                  const o = offsets[row + i];
+                  const odx = o.dx, ody = o.dy;
+                  fxm += wu * wv * odx;
+                  fym += wu * wv * ody;
+                  j00 += dwu * wv * odx;
+                  j01 += wu * dwv * odx;
+                  j10 += dwu * wv * ody;
+                  j11 += wu * dwv * ody;
+                }
+              }
+
+              const ex = fxm - u;
+              const ey = fym - v;
+              if (Math.abs(ex) < 0.0015 && Math.abs(ey) < 0.0015) {
+                converged = true;
+                break;
+              }
+              const det = j00 * j11 - j01 * j10;
+              if (Math.abs(det) < 1e-6) break;
+              const stepU = (j11 * ex - j01 * ey) / det;
+              const stepV = (-j10 * ex + j00 * ey) / det;
+              su -= Math.max(-0.35, Math.min(0.35, stepU));
+              sv -= Math.max(-0.35, Math.min(0.35, stepV));
+              if (su < -0.25 || su > 1.25 || sv < -0.25 || sv > 1.25) break;
             }
+
+            if (!converged) {
+              // 最終収束判定（順写像が元の出力座標と一致し、かつ[0,1]内にある場合のみ採用）
+              if (su < 0 || su > 1 || sv < 0 || sv > 1) continue;
+              const [fdx, fdy] = evalMeshDisplacement(su, sv, offsets);
+              if (Math.abs(su + fdx - u) > 0.006 || Math.abs(sv + fdy - v) > 0.006) continue;
+            } else if (su < 0 || su > 1 || sv < 0 || sv > 1) {
+              continue;
+            }
+
             u = su;
             v = sv;
           }

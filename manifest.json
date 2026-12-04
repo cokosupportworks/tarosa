@@ -1,0 +1,22 @@
+{
+  "id": "./tarosa-title-logo-studio",
+  "name": "たろさ -タイトルロゴ作成-",
+  "short_name": "たろさ",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#FFF7FA",
+  "theme_color": "#EC4899",
+  "icons": [
+    {
+      "src": "./apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "./tarosa_logo.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
