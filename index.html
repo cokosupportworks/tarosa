@@ -2681,6 +2681,9 @@
       const [dragLayerKey, setDragLayerKey] = useState(null); // layerId または 'folder:<folderId>'
       const [dragOverLayerId, setDragOverLayerId] = useState(null);
       const touchDragRef = useRef({ active: false, sourceKey: null });
+      const groupSliderRef = useRef(null);
+      const lastEditedAxisRef = useRef('x'); // 'x' | 'y'（比率戻すで直前に調整した側を基準にする）
+      const [groupSliderState, setGroupSliderState] = useState({ sx: 1, sy: 1, rot: 0 });
       const [activeLayerId, setActiveLayerId] = useState(null);
       const [selectedLayerIds, setSelectedLayerIds] = useState([]); // 複数選択対応
       const [activeTool, setActiveTool] = useState('move');
@@ -2810,6 +2813,46 @@
           window.removeEventListener('orientationchange', handleResize);
         };
       }, []);
+
+      // 選択レイヤー構成が変わったらグループ用フローティングスライダーを初期化
+      useEffect(() => {
+        groupSliderRef.current = null;
+        setGroupSliderState({ sx: 1, sy: 1, rot: 0 });
+      }, [selectedLayerIds.join(',')]);
+
+      // 複数レイヤーをひとまとまりに包む統合バウンディングボックスを算出
+      const getGroupBoundingBox = (targetLayers) => {
+        if (!targetLayers || targetLayers.length === 0) return null;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        targetLayers.forEach(l => {
+          const { sx, sy } = getLayerScale(l);
+          const hw = (l.width * sx) / 2;
+          const hh = (l.height * sy) / 2;
+          const rad = ((l.rotation || 0) * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const pts = [
+            [-hw, -hh], [hw, -hh],
+            [-hw, hh], [hw, hh]
+          ];
+          pts.forEach(([px, py]) => {
+            const wx = l.x + px * cos - py * sin;
+            const wy = l.y + px * sin + py * cos;
+            if (wx < minX) minX = wx;
+            if (wx > maxX) maxX = wx;
+            if (wy < minY) minY = wy;
+            if (wy > maxY) maxY = wy;
+          });
+        });
+        if (!isFinite(minX)) return null;
+        return {
+          minX, maxX, minY, maxY,
+          cx: (minX + maxX) / 2,
+          cy: (minY + maxY) / 2,
+          w: Math.max(24, maxX - minX),
+          h: Math.max(24, maxY - minY)
+        };
+      };
 
       // 操作マニュアル（iframe内）からの「アプリに戻る」メッセージを受信してモーダルを閉じる
       useEffect(() => {
@@ -3398,16 +3441,48 @@
           ctx.restore();
         }
 
-        const origData = ctx.getImageData(0, 0, canvasSize.width, canvasSize.height);
+        const fullData = ctx.getImageData(0, 0, canvasSize.width, canvasSize.height);
+        const fd = fullData.data;
+        let minX = canvasSize.width, minY = canvasSize.height, maxX = -1, maxY = -1;
+        for (let py = 0; py < canvasSize.height; py++) {
+          const rowOff = py * canvasSize.width;
+          for (let px = 0; px < canvasSize.width; px++) {
+            if (fd[(rowOff + px) * 4 + 3] > 2) {
+              if (px < minX) minX = px;
+              if (px > maxX) maxX = px;
+              if (py < minY) minY = py;
+              if (py > maxY) maxY = py;
+            }
+          }
+        }
+        // 透明余白を自動トリミングして実ピクセルにピッタリ合った最小の選択枠にする
+        let trimX = 0, trimY = 0, trimW = canvasSize.width, trimH = canvasSize.height;
+        if (maxX >= minX && maxY >= minY) {
+          const margin = 2;
+          trimX = Math.max(0, minX - margin);
+          trimY = Math.max(0, minY - margin);
+          const endX = Math.min(canvasSize.width - 1, maxX + margin);
+          const endY = Math.min(canvasSize.height - 1, maxY + margin);
+          trimW = Math.max(8, endX - trimX + 1);
+          trimH = Math.max(8, endY - trimY + 1);
+        }
+
+        const trimmedCanvas = document.createElement('canvas');
+        trimmedCanvas.width = trimW;
+        trimmedCanvas.height = trimH;
+        const tCtx = trimmedCanvas.getContext('2d');
+        tCtx.drawImage(mergeCanvas, trimX, trimY, trimW, trimH, 0, 0, trimW, trimH);
+
+        const origData = tCtx.getImageData(0, 0, trimW, trimH);
         const mskCanvas = document.createElement('canvas');
-        mskCanvas.width = canvasSize.width;
-        mskCanvas.height = canvasSize.height;
+        mskCanvas.width = trimW;
+        mskCanvas.height = trimH;
         const mskCtx = mskCanvas.getContext('2d');
         mskCtx.fillStyle = '#FFFFFF';
-        mskCtx.fillRect(0, 0, canvasSize.width, canvasSize.height);
+        mskCtx.fillRect(0, 0, trimW, trimH);
 
         // 元画像の透明部分をマスクにも反映
-        const mData = mskCtx.getImageData(0, 0, canvasSize.width, canvasSize.height);
+        const mData = mskCtx.getImageData(0, 0, trimW, trimH);
         for (let i = 0; i < origData.data.length; i += 4) {
           mData.data[i + 3] = origData.data[i + 3];
         }
@@ -3422,15 +3497,17 @@
           locked: false,
           opacity: 100,
           blendMode: 'source-over',
-          x: canvasSize.width / 2,
-          y: canvasSize.height / 2,
+          x: Math.round(trimX + trimW / 2),
+          y: Math.round(trimY + trimH / 2),
           scale: 1,
+          scaleX: 1,
+          scaleY: 1,
           rotation: 0,
-          width: canvasSize.width,
-          height: canvasSize.height,
+          width: trimW,
+          height: trimH,
           originalImageData: origData,
           maskCanvas: mskCanvas,
-          processedCanvas: mergeCanvas,
+          processedCanvas: trimmedCanvas,
           adjustments: { brightness: 0, contrast: 0, saturation: 0, warmth: 0, tint: 0 },
           edgeRefinement: { choke: 0, feather: 0, defringe: false, lightWrap: 0 }
         };
@@ -3837,141 +3914,7 @@
           ctx.restore();
         }
 
-        // 複数選択されているサブレイヤーの枠表示
-        layers.forEach(layer => {
-          if (!layer.visible || !selectedLayerIds.includes(layer.id) || layer.id === activeLayerId) return;
-          ctx.save();
-          ctx.translate(layer.x, layer.y);
-          ctx.rotate(((layer.rotation || 0) * Math.PI) / 180);
-          const { sx, sy } = getLayerScale(layer);
-          const sw = layer.width * sx;
-          const sh = layer.height * sy;
-          ctx.strokeStyle = '#A855F7'; // 複数選択サブ枠はパープル
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 4]);
-          ctx.strokeRect(-sw / 2, -sh / 2, sw, sh);
-          ctx.restore();
-        });
-
-        // メインのアクティブレイヤーのバウンディングボックス＋変形・回転・アスペクト比・図形専用ハンドル
-        if (activeLayer && activeLayer.visible && activeTool !== 'crop') {
-          ctx.save();
-          ctx.translate(activeLayer.x, activeLayer.y);
-          ctx.rotate(((activeLayer.rotation || 0) * Math.PI) / 180);
-          const { sx, sy } = getLayerScale(activeLayer);
-          const sw = activeLayer.width * sx;
-          const sh = activeLayer.height * sy;
-
-          ctx.strokeStyle = '#38BDF8';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([6, 4]);
-          ctx.strokeRect(-sw / 2, -sh / 2, sw, sh);
-          ctx.setLineDash([]);
-
-          // 回転用トップハンドル（緑の丸）
-          ctx.beginPath();
-          ctx.moveTo(0, -sh / 2);
-          ctx.lineTo(0, -sh / 2 - 22);
-          ctx.strokeStyle = '#38BDF8';
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.arc(0, -sh / 2 - 22, 6, 0, Math.PI * 2);
-          ctx.fillStyle = '#10B981';
-          ctx.strokeStyle = '#FFFFFF';
-          ctx.lineWidth = 1.5;
-          ctx.fill();
-          ctx.stroke();
-
-          // 四隅の拡大縮小ハンドル（青い丸・比率維持）
-          const corners = [
-            [-sw / 2, -sh / 2], [sw / 2, -sh / 2],
-            [-sw / 2, sh / 2], [sw / 2, sh / 2]
-          ];
-          ctx.fillStyle = '#0284C7';
-          ctx.strokeStyle = '#FFFFFF';
-          ctx.lineWidth = 1.5;
-          corners.forEach(([cx, cy]) => {
-            ctx.beginPath();
-            ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.stroke();
-          });
-
-          // 上下左右4辺の中点ハンドル（シアン四角・アスペクト比自由変更）
-          const sideHandles = [
-            [sw / 2, 0], [-sw / 2, 0],
-            [0, sh / 2], [0, -sh / 2]
-          ];
-          ctx.fillStyle = '#22D3EE';
-          ctx.strokeStyle = '#0F172A';
-          ctx.lineWidth = 1.5;
-          sideHandles.forEach(([hx, hy]) => {
-            ctx.beginPath();
-            ctx.rect(hx - 4.5, hy - 4.5, 9, 9);
-            ctx.fill();
-            ctx.stroke();
-          });
-
-          // 自由メッシュ・ワープ制御点グリッド（3×3＝9点・マゼンタ）
-          if (activeLayer.warp?.meshEnabled && activeTool === 'move') {
-            const meshHandles = getWarpMeshHandles(activeLayer);
-            if (meshHandles.length === 9) {
-              ctx.save();
-              ctx.strokeStyle = 'rgba(232, 121, 249, 0.8)';
-              ctx.lineWidth = 1.5;
-              ctx.setLineDash([4, 3]);
-              // 横3本・縦3本のグリッド線を描画
-              for (let r = 0; r < 3; r++) {
-                ctx.beginPath();
-                ctx.moveTo(meshHandles[r * 3].rx, meshHandles[r * 3].ry);
-                ctx.quadraticCurveTo(meshHandles[r * 3 + 1].rx, meshHandles[r * 3 + 1].ry, meshHandles[r * 3 + 2].rx, meshHandles[r * 3 + 2].ry);
-                ctx.stroke();
-              }
-              for (let c = 0; c < 3; c++) {
-                ctx.beginPath();
-                ctx.moveTo(meshHandles[c].rx, meshHandles[c].ry);
-                ctx.quadraticCurveTo(meshHandles[3 + c].rx, meshHandles[3 + c].ry, meshHandles[6 + c].rx, meshHandles[6 + c].ry);
-                ctx.stroke();
-              }
-              ctx.setLineDash([]);
-              // 9個の制御点丸ハンドル
-              meshHandles.forEach(h => {
-                ctx.beginPath();
-                ctx.arc(h.rx, h.ry, 6.5, 0, Math.PI * 2);
-                ctx.fillStyle = '#D946EF';
-                ctx.strokeStyle = '#FFFFFF';
-                ctx.lineWidth = 2;
-                ctx.fill();
-                ctx.stroke();
-              });
-              ctx.restore();
-            }
-          }
-
-          // 図形専用ダイレクト編集ハンドル（吹き出ししっぽ・個別トゲ・矢印先端）
-          if (activeLayer.type === 'shape' && activeTool === 'move') {
-            const shapeHandles = getShapeEditHandles(activeLayer);
-            shapeHandles.forEach(h => {
-              const isSelectedSpike = h.kind === 'spike' && h.spikeIndex === selectedSpikeIndex;
-              ctx.beginPath();
-              if (h.kind === 'tail' || h.kind === 'arrow_head') {
-                ctx.arc(h.rx, h.ry, 7, 0, Math.PI * 2);
-                ctx.fillStyle = '#F97316';
-                ctx.strokeStyle = '#FFFFFF';
-                ctx.lineWidth = 2;
-              } else {
-                ctx.arc(h.rx, h.ry, isSelectedSpike ? 7 : 4.5, 0, Math.PI * 2);
-                ctx.fillStyle = isSelectedSpike ? '#F97316' : '#FACC15';
-                ctx.strokeStyle = isSelectedSpike ? '#FFFFFF' : '#0F172A';
-                ctx.lineWidth = isSelectedSpike ? 2 : 1.2;
-              }
-              ctx.fill();
-              ctx.stroke();
-            });
-          }
-          ctx.restore();
-        }
+        // 選択枠・ハンドルはキャンバス外にもはみ出せるよう SVG オーバーレイで描画する（renderMainViewport内では描画しない）
 
         // トリミング（クロップ）枠＆三分割グリッド＆ダークオーバーレイ描画
         if (activeTool === 'crop' && cropRect) {
@@ -4371,20 +4314,17 @@
           return;
         }
 
-        // 手のひらツール：1本指またはマウスドラッグでキャンバスをパン移動
+        // 手のひらツール：1本指またはマウスドラッグでキャンバスを無制限にパン移動
         if (activeTool === 'hand') {
           const clientX = e.touches ? e.touches[0].clientX : e.clientX;
           const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-          const scroller = canvasScrollRef.current;
-          if (scroller) {
-            handPanRef.current = {
-              startX: clientX,
-              startY: clientY,
-              scrollLeft: scroller.scrollLeft,
-              scrollTop: scroller.scrollTop
-            };
-            isDraggingRef.current = true;
-          }
+          handPanRef.current = {
+            startX: clientX,
+            startY: clientY,
+            startPanX: pan.x,
+            startPanY: pan.y
+          };
+          isDraggingRef.current = true;
           return;
         }
 
@@ -4447,9 +4387,82 @@
 
         if (activeTool === 'move') {
           dragMovedRef.current = false;
+          const invZ = Math.max(0.15, Math.min(2.5, 1 / zoom));
+          const hitR = 16 * invZ;
+          const rotStem = 22 * invZ;
 
-          // まず現在のアクティブレイヤーの専用ハンドル・回転・リサイズ・辺ハンドルを優先判定
-          if (activeLayer && activeLayer.visible && !activeLayer.locked) {
+          // 複数選択・フォルダ選択時：ひとまとまりの統合バウンディングボックスの回転・拡大縮小・伸縮ハンドルを優先判定
+          const selectedVisibleForTransform = layers.filter(l => l.visible && !l.locked && selectedLayerIds.includes(l.id));
+          if (selectedVisibleForTransform.length > 1) {
+            const gbox = getGroupBoundingBox(selectedVisibleForTransform);
+            if (gbox) {
+              const rx = pt.x - gbox.cx;
+              const ry = pt.y - gbox.cy;
+              const sw = gbox.w;
+              const sh = gbox.h;
+              const initSnapshot = selectedVisibleForTransform.map(l => {
+                const { sx, sy } = getLayerScale(l);
+                return { id: l.id, x: l.x, y: l.y, scale: l.scale ?? 1, scaleX: sx, scaleY: sy, rotation: l.rotation || 0 };
+              });
+
+              // G-1. グループ一括回転ハンドル
+              if (Math.hypot(rx, ry - (-sh / 2 - rotStem)) <= hitR) {
+                isDraggingRef.current = true;
+                transformModeRef.current = 'group_rotate';
+                dragStartRef.current = {
+                  x: pt.x, y: pt.y,
+                  gcx: gbox.cx, gcy: gbox.cy,
+                  startAngle: Math.atan2(pt.y - gbox.cy, pt.x - gbox.cx) * (180 / Math.PI),
+                  initialLayers: initSnapshot
+                };
+                return;
+              }
+
+              // G-2. グループ一括拡大縮小（四隅・比率維持）
+              const gCorners = [
+                [-sw / 2, -sh / 2], [sw / 2, -sh / 2],
+                [-sw / 2, sh / 2], [sw / 2, sh / 2]
+              ];
+              if (gCorners.some(([cx, cy]) => Math.hypot(rx - cx, ry - cy) <= hitR)) {
+                isDraggingRef.current = true;
+                transformModeRef.current = 'group_scale';
+                dragStartRef.current = {
+                  x: pt.x, y: pt.y,
+                  gcx: gbox.cx, gcy: gbox.cy,
+                  startDist: Math.max(12, Math.hypot(pt.x - gbox.cx, pt.y - gbox.cy)),
+                  initialLayers: initSnapshot
+                };
+                return;
+              }
+
+              // G-3. グループ横X・縦Y伸縮（4辺中点）
+              if (Math.hypot(rx - sw / 2, ry) <= hitR || Math.hypot(rx + sw / 2, ry) <= hitR) {
+                isDraggingRef.current = true;
+                transformModeRef.current = 'group_scale_x';
+                dragStartRef.current = {
+                  x: pt.x, y: pt.y,
+                  gcx: gbox.cx, gcy: gbox.cy,
+                  startRx: Math.max(12, Math.abs(rx)),
+                  initialLayers: initSnapshot
+                };
+                return;
+              }
+              if (Math.hypot(rx, ry - sh / 2) <= hitR || Math.hypot(rx, ry + sh / 2) <= hitR) {
+                isDraggingRef.current = true;
+                transformModeRef.current = 'group_scale_y';
+                dragStartRef.current = {
+                  x: pt.x, y: pt.y,
+                  gcx: gbox.cx, gcy: gbox.cy,
+                  startRy: Math.max(12, Math.abs(ry)),
+                  initialLayers: initSnapshot
+                };
+                return;
+              }
+            }
+          }
+
+          // 単体選択時：アクティブレイヤーの専用ハンドル・回転・リサイズ・辺ハンドルを優先判定
+          if (selectedVisibleForTransform.length <= 1 && activeLayer && activeLayer.visible && !activeLayer.locked) {
             const dx = pt.x - activeLayer.x;
             const dy = pt.y - activeLayer.y;
             const rad = (-(activeLayer.rotation || 0) * Math.PI) / 180;
@@ -4462,7 +4475,7 @@
             // 0-A. 自由メッシュ・ワープ（3×3制御点）ハンドル判定
             if (activeLayer.warp?.meshEnabled) {
               const meshHandles = getWarpMeshHandles(activeLayer);
-              const hitMesh = meshHandles.find(h => Math.hypot(rx - h.rx, ry - h.ry) <= 14);
+              const hitMesh = meshHandles.find(h => Math.hypot(rx - h.rx, ry - h.ry) <= hitR);
               if (hitMesh) {
                 isDraggingRef.current = true;
                 transformModeRef.current = 'warp_mesh';
@@ -4480,7 +4493,7 @@
             // 0. 図形専用ダイレクト編集ハンドル（しっぽ・個別トゲ・矢印先端）
             if (activeLayer.type === 'shape') {
               const shapeHandles = getShapeEditHandles(activeLayer);
-              const hitShapeHandle = shapeHandles.find(h => Math.hypot(rx - h.rx, ry - h.ry) <= 13);
+              const hitShapeHandle = shapeHandles.find(h => Math.hypot(rx - h.rx, ry - h.ry) <= hitR);
               if (hitShapeHandle) {
                 isDraggingRef.current = true;
                 if (hitShapeHandle.kind === 'tail') {
@@ -4513,8 +4526,8 @@
               }
             }
 
-            // 1. 回転ハンドル判定 (上部 0, -sh/2 - 22)
-            if (Math.hypot(rx - 0, ry - (-sh / 2 - 22)) <= 14) {
+            // 1. 回転ハンドル判定 (上部 0, -sh/2 - rotStem)
+            if (Math.hypot(rx - 0, ry - (-sh / 2 - rotStem)) <= hitR) {
               isDraggingRef.current = true;
               transformModeRef.current = 'rotate';
               dragStartRef.current = {
@@ -4532,7 +4545,7 @@
               [-sw / 2, -sh / 2], [sw / 2, -sh / 2],
               [-sw / 2, sh / 2], [sw / 2, sh / 2]
             ];
-            const hitCorner = corners.some(([cx, cy]) => Math.hypot(rx - cx, ry - cy) <= 14);
+            const hitCorner = corners.some(([cx, cy]) => Math.hypot(rx - cx, ry - cy) <= hitR);
             if (hitCorner) {
               isDraggingRef.current = true;
               transformModeRef.current = 'scale';
@@ -4549,7 +4562,7 @@
             }
 
             // 2.5 上下左右の辺ハンドル判定（アスペクト比を個別に変更）
-            if (Math.hypot(rx - sw / 2, ry) <= 12 || Math.hypot(rx + sw / 2, ry) <= 12) {
+            if (Math.hypot(rx - sw / 2, ry) <= hitR || Math.hypot(rx + sw / 2, ry) <= hitR) {
               isDraggingRef.current = true;
               transformModeRef.current = 'scale_x';
               dragStartRef.current = {
@@ -4561,7 +4574,7 @@
               };
               return;
             }
-            if (Math.hypot(rx, ry - sh / 2) <= 12 || Math.hypot(rx, ry + sh / 2) <= 12) {
+            if (Math.hypot(rx, ry - sh / 2) <= hitR || Math.hypot(rx, ry + sh / 2) <= hitR) {
               isDraggingRef.current = true;
               transformModeRef.current = 'scale_y';
               dragStartRef.current = {
@@ -4673,30 +4686,27 @@
       };
 
       const handlePointerMove = (e) => {
-        // 2本指ドラッグによるキャンバス移動
+        // 2本指ドラッグによる無制限キャンバス移動
         if (e.touches && e.touches.length >= 2) {
           const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
           const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-          const scroller = canvasScrollRef.current;
-          if (twoFingerPanRef.current && scroller) {
+          if (twoFingerPanRef.current) {
             const dx = mx - twoFingerPanRef.current.lastX;
             const dy = my - twoFingerPanRef.current.lastY;
-            scroller.scrollLeft -= dx;
-            scroller.scrollTop -= dy;
+            setPan(prev => ({ x: prev.x + dx, y: prev.y + dy }));
           }
           twoFingerPanRef.current = { lastX: mx, lastY: my };
           return;
         }
 
-        // 手のひらツールによるキャンバス移動
+        // 手のひらツールによる無制限キャンバス移動
         if (activeTool === 'hand') {
-          if (!handPanRef.current || !canvasScrollRef.current) return;
+          if (!handPanRef.current) return;
           const clientX = e.touches ? e.touches[0].clientX : e.clientX;
           const clientY = e.touches ? e.touches[0].clientY : e.clientY;
           const dx = clientX - handPanRef.current.startX;
           const dy = clientY - handPanRef.current.startY;
-          canvasScrollRef.current.scrollLeft = handPanRef.current.scrollLeft - dx;
-          canvasScrollRef.current.scrollTop = handPanRef.current.scrollTop - dy;
+          setPan({ x: handPanRef.current.startPanX + dx, y: handPanRef.current.startPanY + dy });
           return;
         }
 
@@ -4815,9 +4825,11 @@
         }
 
         if (activeTool === 'move') {
+          const mode = transformModeRef.current;
+          const isGroupTransform = mode === 'group_rotate' || mode === 'group_scale' || mode === 'group_scale_x' || mode === 'group_scale_y';
           const targetId = dragStartRef.current.targetId || activeLayer?.id;
           const targetLayer = layers.find(l => l.id === targetId) || activeLayer;
-          if (!targetLayer) return;
+          if (!isGroupTransform && !targetLayer) return;
 
           // 実際にドラッグが発生した初回だけ履歴を積む（単なるクリック選択では履歴を汚さない）
           if (!dragMovedRef.current && Math.hypot(pt.x - dragStartRef.current.x, pt.y - dragStartRef.current.y) > 2) {
@@ -4825,6 +4837,93 @@
             dragMovedRef.current = true;
           }
           if (!dragMovedRef.current) return;
+
+          // グループ一括回転（グループ中心を軸に全選択レイヤーの位置と角度を等しく回転）
+          if (mode === 'group_rotate') {
+            const { gcx, gcy, startAngle, initialLayers } = dragStartRef.current;
+            const currentAngle = Math.atan2(pt.y - gcy, pt.x - gcx) * (180 / Math.PI);
+            let deltaDeg = currentAngle - startAngle;
+            if (e.shiftKey) deltaDeg = Math.round(deltaDeg / 15) * 15;
+            const rad = (deltaDeg * Math.PI) / 180;
+            const cos = Math.cos(rad);
+            const sin = Math.sin(rad);
+            const initMap = new Map(initialLayers.map(it => [it.id, it]));
+            setLayers(prev => prev.map(l => {
+              const init = initMap.get(l.id);
+              if (!init) return l;
+              const dx = init.x - gcx;
+              const dy = init.y - gcy;
+              let nextRot = Math.round(init.rotation + deltaDeg);
+              while (nextRot > 180) nextRot -= 360;
+              while (nextRot < -180) nextRot += 360;
+              return {
+                ...l,
+                x: Math.round(gcx + dx * cos - dy * sin),
+                y: Math.round(gcy + dx * sin + dy * cos),
+                rotation: nextRot
+              };
+            }));
+            return;
+          }
+
+          // グループ一括拡大縮小（グループ中心を基準に全選択レイヤーの位置とサイズを等しく拡縮）
+          if (mode === 'group_scale') {
+            const { gcx, gcy, startDist, initialLayers } = dragStartRef.current;
+            const currentDist = Math.max(10, Math.hypot(pt.x - gcx, pt.y - gcy));
+            const ratio = Math.max(0.1, Math.min(4.0, currentDist / startDist));
+            const initMap = new Map(initialLayers.map(it => [it.id, it]));
+            setLayers(prev => prev.map(l => {
+              const init = initMap.get(l.id);
+              if (!init) return l;
+              return {
+                ...l,
+                x: Math.round(gcx + (init.x - gcx) * ratio),
+                y: Math.round(gcy + (init.y - gcy) * ratio),
+                scale: Number(Math.max(0.08, Math.min(4.0, init.scale * ratio)).toFixed(2)),
+                scaleX: Number(Math.max(0.08, Math.min(4.0, init.scaleX * ratio)).toFixed(2)),
+                scaleY: Number(Math.max(0.08, Math.min(4.0, init.scaleY * ratio)).toFixed(2))
+              };
+            }));
+            return;
+          }
+
+          // グループ一括横X伸縮
+          if (mode === 'group_scale_x') {
+            const { gcx, startRx, initialLayers } = dragStartRef.current;
+            const curRx = Math.max(10, Math.abs(pt.x - gcx));
+            const ratio = Math.max(0.1, Math.min(4.0, curRx / startRx));
+            const initMap = new Map(initialLayers.map(it => [it.id, it]));
+            setLayers(prev => prev.map(l => {
+              const init = initMap.get(l.id);
+              if (!init) return l;
+              return {
+                ...l,
+                x: Math.round(gcx + (init.x - gcx) * ratio),
+                scaleX: Number(Math.max(0.08, Math.min(4.0, init.scaleX * ratio)).toFixed(2)),
+                scaleY: init.scaleY
+              };
+            }));
+            return;
+          }
+
+          // グループ一括縦Y伸縮
+          if (mode === 'group_scale_y') {
+            const { gcy, startRy, initialLayers } = dragStartRef.current;
+            const curRy = Math.max(10, Math.abs(pt.y - gcy));
+            const ratio = Math.max(0.1, Math.min(4.0, curRy / startRy));
+            const initMap = new Map(initialLayers.map(it => [it.id, it]));
+            setLayers(prev => prev.map(l => {
+              const init = initMap.get(l.id);
+              if (!init) return l;
+              return {
+                ...l,
+                y: Math.round(gcy + (init.y - gcy) * ratio),
+                scaleX: init.scaleX,
+                scaleY: Number(Math.max(0.08, Math.min(4.0, init.scaleY * ratio)).toFixed(2))
+              };
+            }));
+            return;
+          }
 
           if (transformModeRef.current === 'rotate') {
             const currentAngle = Math.atan2(pt.y - targetLayer.y, pt.x - targetLayer.x) * (180 / Math.PI);
@@ -4877,7 +4976,7 @@
             const rad = (angleDeg * Math.PI) / 180;
             const edgeDist = Math.hypot(Math.cos(rad) * (targetLayer.shapeStyle.w / 2), Math.sin(rad) * (targetLayer.shapeStyle.h / 2));
             const curDist = Math.hypot(lx, ly);
-            const nextLen = Math.max(0, Math.min(200, Math.round(curDist - edgeDist)));
+            const nextLen = Math.max(0, Math.min(600, Math.round(curDist - edgeDist)));
             setLayers(prev => prev.map(l => {
               if (l.id !== targetLayer.id) return l;
               const updated = { ...l, shapeStyle: { ...l.shapeStyle, tailAngle: angleDeg, tailLength: nextLen } };
@@ -4909,7 +5008,7 @@
             const angleOffset = Math.max(-40, Math.min(40, Math.round(diffDeg)));
 
             const normDist = Math.hypot(lx / (s.w / 2), ly / (s.h / 2));
-            const lengthScale = Number(Math.max(0.25, Math.min(2.6, normDist)).toFixed(2));
+            const lengthScale = Number(Math.max(0.25, Math.min(8.0, normDist)).toFixed(2));
 
             setLayers(prev => prev.map(l => {
               if (l.id !== targetLayer.id) return l;
@@ -5139,6 +5238,10 @@
           return;
         }
 
+        if (dragMovedRef.current && groupSliderRef.current) {
+          groupSliderRef.current = null;
+          setGroupSliderState({ sx: 1, sy: 1, rot: 0 });
+        }
         isDraggingRef.current = false;
         dragMovedRef.current = false;
         transformModeRef.current = 'move';
@@ -6486,8 +6589,9 @@
                       }}
                       onDoubleClick={() => {
                         setZoom(1);
+                        setPan({ x: 0, y: 0 });
                         setIsEditingZoom(false);
-                        showToast('表示倍率を 100% にリセットしました');
+                        showToast('表示倍率を 100%・位置を中央にリセットしました');
                       }}
                       className="font-mono text-[11px] w-16 text-center rounded bg-white border border-pink-400 px-1 py-0.5 text-slate-200 focus:outline-none"
                     />
@@ -6508,7 +6612,8 @@
                         }
                         setIsEditingZoom(false);
                         setZoom(1);
-                        showToast('表示倍率を 100% にリセットしました');
+                        setPan({ x: 0, y: 0 });
+                        showToast('表示倍率を 100%・位置を中央にリセットしました');
                       }}
                       className="font-mono text-[11px] w-14 text-center py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 cursor-text transition"
                       title="クリックで直接数値入力 (10〜2000%) / ダブルクリックで100%に戻す"
@@ -6531,72 +6636,232 @@
 
               {/* キャンバス領域ラッパー（フローティング操作バー＆トーストをスクロール外で固定配置） */}
               <div className="flex-1 relative min-h-0 flex flex-col overflow-hidden">
-                {/* 選択中オブジェクト用フローティングバー（選択時のみキャンバス上端に表示・選択解除で非表示） */}
-                {activeLayer && (() => {
-                  const { sx, sy } = getLayerScale(activeLayer);
+                {/* 選択中オブジェクト用フローティングバー（単体／グループ一括の横X・縦Y・回転に両対応） */}
+                {(activeLayer || selectedLayerIds.length > 0) && (() => {
+                  const selectedVisible = layers.filter(l => l.visible && selectedLayerIds.includes(l.id));
+                  const isGroup = selectedVisible.length > 1;
+                  if (!isGroup && !activeLayer) return null;
+
+                  const ensureGroupSliderBase = () => {
+                    if (groupSliderRef.current) return groupSliderRef.current;
+                    const gbox = getGroupBoundingBox(selectedVisible);
+                    if (!gbox) return null;
+                    pushHistoryState();
+                    const base = {
+                      gcx: gbox.cx,
+                      gcy: gbox.cy,
+                      initialLayers: selectedVisible.map(l => {
+                        const { sx, sy } = getLayerScale(l);
+                        return { id: l.id, x: l.x, y: l.y, scale: l.scale ?? 1, scaleX: sx, scaleY: sy, rotation: l.rotation || 0 };
+                      })
+                    };
+                    groupSliderRef.current = base;
+                    return base;
+                  };
+
+                  const applyGroupTransformFromSlider = (nextSx, nextSy, nextRot) => {
+                    const base = ensureGroupSliderBase();
+                    if (!base) return;
+                    const { gcx, gcy, initialLayers } = base;
+                    const rad = (nextRot * Math.PI) / 180;
+                    const cos = Math.cos(rad);
+                    const sin = Math.sin(rad);
+                    const initMap = new Map(initialLayers.map(it => [it.id, it]));
+                    setGroupSliderState({ sx: nextSx, sy: nextSy, rot: nextRot });
+                    setLayers(prev => prev.map(l => {
+                      const init = initMap.get(l.id);
+                      if (!init) return l;
+                      const sxDx = (init.x - gcx) * nextSx;
+                      const syDy = (init.y - gcy) * nextSy;
+                      const rx = sxDx * cos - syDy * sin;
+                      const ry = sxDx * sin + syDy * cos;
+                      let rot = Math.round(init.rotation + nextRot);
+                      while (rot > 180) rot -= 360;
+                      while (rot < -180) rot += 360;
+                      return {
+                        ...l,
+                        x: Math.round(gcx + rx),
+                        y: Math.round(gcy + ry),
+                        scale: Number(Math.max(0.08, Math.min(4.0, init.scale * ((nextSx + nextSy) / 2))).toFixed(2)),
+                        scaleX: Number(Math.max(0.08, Math.min(4.0, init.scaleX * nextSx)).toFixed(2)),
+                        scaleY: Number(Math.max(0.08, Math.min(4.0, init.scaleY * nextSy)).toFixed(2)),
+                        rotation: rot
+                      };
+                    }));
+                  };
+
+                  const { sx, sy } = isGroup ? groupSliderState : getLayerScale(activeLayer);
+                  const curRot = isGroup ? groupSliderState.rot : (activeLayer.rotation || 0);
+                  const clampScale = (v) => Number(Math.max(0.1, Math.min(5.0, v)).toFixed(2));
+                  const setScaleXValue = (nextVal) => {
+                    const val = clampScale(nextVal);
+                    lastEditedAxisRef.current = 'x';
+                    if (isGroup) {
+                      applyGroupTransformFromSlider(val, groupSliderState.sy, groupSliderState.rot);
+                    } else {
+                      setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: val, scaleY: l.scaleY ?? l.scale ?? 1 } : l));
+                    }
+                  };
+                  const setScaleYValue = (nextVal) => {
+                    const val = clampScale(nextVal);
+                    lastEditedAxisRef.current = 'y';
+                    if (isGroup) {
+                      applyGroupTransformFromSlider(groupSliderState.sx, val, groupSliderState.rot);
+                    } else {
+                      setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: l.scaleX ?? l.scale ?? 1, scaleY: val } : l));
+                    }
+                  };
+                  const setRotValue = (nextVal) => {
+                    let val = Math.round(nextVal);
+                    if (val > 180) val = 180;
+                    if (val < -180) val = -180;
+                    if (isGroup) {
+                      applyGroupTransformFromSlider(groupSliderState.sx, groupSliderState.sy, val);
+                    } else {
+                      setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, rotation: val } : l));
+                    }
+                  };
+
                   return (
-                    <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 max-w-[96%] bg-slate-900/95 border border-pink-300/90 rounded-xl shadow-xl px-3 py-1.5 backdrop-blur-md flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-slate-300 text-xs">
-                      <div className="flex items-center gap-1" title="横幅の拡大率（アスペクト比変更）">
+                    <div
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      className="absolute top-2 left-1/2 -translate-x-1/2 z-20 max-w-[96%] bg-slate-900/95 border border-pink-300/90 rounded-xl shadow-xl px-2.5 py-1.5 backdrop-blur-md flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-slate-300 text-xs"
+                    >
+                      {isGroup && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-purple-500/20 border border-purple-400/50 text-purple-300 text-[10px] font-bold shrink-0">
+                          一括 ({selectedVisible.length})
+                        </span>
+                      )}
+
+                      {/* 横X：1%増減ボタン＋長めスライダー＋直接数値入力 */}
+                      <div className="flex items-center gap-1" title={isGroup ? 'グループ全体の横幅倍率' : '横幅の拡大率（1%単位調整・直接入力可）'}>
                         <span className="text-slate-400 text-[10px] font-semibold">横X</span>
+                        <button
+                          onClick={() => { if (!isGroup) pushHistoryState(); setScaleXValue(sx - 0.01); }}
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold flex items-center justify-center shrink-0"
+                          title="横Xを1%縮小"
+                        >−</button>
                         <input
                           type="range"
                           min="0.1"
                           max="3.0"
-                          step="0.02"
-                          value={sx}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: val, scaleY: l.scaleY ?? l.scale ?? 1 } : l));
-                          }}
-                          className="w-16 accent-cyan-400"
+                          step="0.01"
+                          value={Math.min(3.0, sx)}
+                          onChange={(e) => setScaleXValue(parseFloat(e.target.value))}
+                          className="w-24 accent-cyan-400"
                         />
-                        <span className="w-8 text-right font-mono text-[10px] text-cyan-300">{Math.round(sx * 100)}%</span>
+                        <button
+                          onClick={() => { if (!isGroup) pushHistoryState(); setScaleXValue(sx + 0.01); }}
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold flex items-center justify-center shrink-0"
+                          title="横Xを1%拡大"
+                        >＋</button>
+                        <input
+                          type="number"
+                          min="10"
+                          max="500"
+                          value={Math.round(sx * 100)}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10);
+                            if (!isNaN(n)) setScaleXValue(n / 100);
+                          }}
+                          className="w-11 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-right font-mono text-[10px] text-cyan-300"
+                        />
+                        <span className="text-[10px] text-slate-400">%</span>
                       </div>
-                      <div className="flex items-center gap-1" title="縦幅の拡大率（アスペクト比変更）">
+
+                      {/* 縦Y：1%増減ボタン＋長めスライダー＋直接数値入力 */}
+                      <div className="flex items-center gap-1" title={isGroup ? 'グループ全体の縦幅倍率' : '縦幅の拡大率（1%単位調整・直接入力可）'}>
                         <span className="text-slate-400 text-[10px] font-semibold">縦Y</span>
+                        <button
+                          onClick={() => { if (!isGroup) pushHistoryState(); setScaleYValue(sy - 0.01); }}
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold flex items-center justify-center shrink-0"
+                          title="縦Yを1%縮小"
+                        >−</button>
                         <input
                           type="range"
                           min="0.1"
                           max="3.0"
-                          step="0.02"
-                          value={sy}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scaleX: l.scaleX ?? l.scale ?? 1, scaleY: val } : l));
-                          }}
-                          className="w-16 accent-cyan-400"
+                          step="0.01"
+                          value={Math.min(3.0, sy)}
+                          onChange={(e) => setScaleYValue(parseFloat(e.target.value))}
+                          className="w-24 accent-cyan-400"
                         />
-                        <span className="w-8 text-right font-mono text-[10px] text-cyan-300">{Math.round(sy * 100)}%</span>
+                        <button
+                          onClick={() => { if (!isGroup) pushHistoryState(); setScaleYValue(sy + 0.01); }}
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold flex items-center justify-center shrink-0"
+                          title="縦Yを1%拡大"
+                        >＋</button>
+                        <input
+                          type="number"
+                          min="10"
+                          max="500"
+                          value={Math.round(sy * 100)}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10);
+                            if (!isNaN(n)) setScaleYValue(n / 100);
+                          }}
+                          className="w-11 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-right font-mono text-[10px] text-cyan-300"
+                        />
+                        <span className="text-[10px] text-slate-400">%</span>
                       </div>
-                      {Math.abs(sx - sy) > 0.01 && (
+
+                      {/* 比率戻す：直前に調整した側（横Xまたは縦Y）の数値に他方をそのまま揃える */}
+                      {Math.abs(sx - sy) > 0.005 && (
                         <button
                           onClick={() => {
-                            pushHistoryState();
-                            const avg = Number(((sx + sy) / 2).toFixed(2));
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scale: avg, scaleX: avg, scaleY: avg } : l));
+                            const targetScale = lastEditedAxisRef.current === 'y' ? sy : sx;
+                            if (isGroup) {
+                              applyGroupTransformFromSlider(targetScale, targetScale, groupSliderState.rot);
+                            } else {
+                              pushHistoryState();
+                              setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, scale: targetScale, scaleX: targetScale, scaleY: targetScale } : l));
+                            }
+                            showToast(`縦横比を ${Math.round(targetScale * 100)}% に揃えました`);
                           }}
-                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 shrink-0"
-                          title="縦横比を元に戻す"
+                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 font-semibold shrink-0"
+                          title={lastEditedAxisRef.current === 'y' ? `横Xを縦Y (${Math.round(sy * 100)}%) に揃える` : `縦Yを横X (${Math.round(sx * 100)}%) に揃える`}
                         >
                           比率戻す
                         </button>
                       )}
-                      <div className="flex items-center gap-1" title="回転角度">
+
+                      {/* 回転：1°増減ボタン＋スライダー＋直接数値入力 */}
+                      <div className="flex items-center gap-1" title={isGroup ? 'グループ全体の回転角度' : '回転角度（1°単位調整・直接入力可）'}>
                         <span className="text-slate-400 text-[10px] font-semibold">回転</span>
+                        <button
+                          onClick={() => { if (!isGroup) pushHistoryState(); setRotValue(curRot - 1); }}
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold flex items-center justify-center shrink-0"
+                          title="1°左回転"
+                        >−</button>
                         <input
                           type="range"
                           min="-180"
                           max="180"
                           step="1"
-                          value={activeLayer.rotation || 0}
-                          onChange={(e) => {
-                            const val = parseInt(e.target.value, 10);
-                            setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, rotation: val } : l));
-                          }}
-                          className="w-16 accent-sky-400"
+                          value={curRot}
+                          onChange={(e) => setRotValue(parseInt(e.target.value, 10))}
+                          className="w-20 accent-sky-400"
                         />
-                        <span className="w-8 text-right font-mono text-[10px]">{activeLayer.rotation || 0}°</span>
+                        <button
+                          onClick={() => { if (!isGroup) pushHistoryState(); setRotValue(curRot + 1); }}
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] font-bold flex items-center justify-center shrink-0"
+                          title="1°右回転"
+                        >＋</button>
+                        <input
+                          type="number"
+                          min="-180"
+                          max="180"
+                          value={curRot}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10);
+                            if (!isNaN(n)) setRotValue(n);
+                          }}
+                          className="w-11 bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-right font-mono text-[10px]"
+                        />
+                        <span className="text-[10px] text-slate-400">°</span>
                       </div>
+
                       <button
                         onClick={() => {
                           setActiveLayerId(null);
@@ -6611,35 +6876,24 @@
                   );
                 })()}
 
-                {/* キャンバス描画エリア（1本指ドラッグによる意図しないスクロールを防止し、手のひらツール or 2本指ドラッグのみで移動） */}
+                {/* キャンバス描画エリア（無制限パン・ホイールスクロール＆キャンバス外ハンドル操作に対応） */}
                 <div
                   ref={canvasScrollRef}
                   style={{ touchAction: 'none' }}
-                  onMouseDown={(e) => {
-                    if (e.target === viewportCanvasRef.current) return;
-                    if (activeTool === 'hand') handlePointerDown(e);
+                  onMouseDown={handlePointerDown}
+                  onMouseMove={handlePointerMove}
+                  onMouseUp={handlePointerUp}
+                  onTouchStart={handlePointerDown}
+                  onTouchMove={handlePointerMove}
+                  onTouchEnd={handlePointerUp}
+                  onWheel={(e) => {
+                    if (!e.ctrlKey && !e.metaKey) {
+                      setPan(prev => ({ x: prev.x - e.deltaX, y: prev.y - e.deltaY }));
+                    }
                   }}
-                  onMouseMove={(e) => {
-                    if (e.target === viewportCanvasRef.current) return;
-                    if (handPanRef.current.active) handlePointerMove(e);
-                  }}
-                  onMouseUp={(e) => {
-                    if (e.target === viewportCanvasRef.current) return;
-                    if (handPanRef.current.active) handlePointerUp(e);
-                  }}
-                  onTouchStart={(e) => {
-                    if (e.target === viewportCanvasRef.current) return;
-                    if (activeTool === 'hand' || (e.touches && e.touches.length === 2)) handlePointerDown(e);
-                  }}
-                  onTouchMove={(e) => {
-                    if (e.target === viewportCanvasRef.current) return;
-                    if (handPanRef.current.active || twoFingerPanRef.current.active) handlePointerMove(e);
-                  }}
-                  onTouchEnd={(e) => {
-                    if (e.target === viewportCanvasRef.current) return;
-                    if (handPanRef.current.active || twoFingerPanRef.current.active) handlePointerUp(e);
-                  }}
-                  className={`tarosa-canvas-bg flex-1 flex overflow-auto ${isMobilePortrait ? 'p-3' : 'p-8'} relative ${activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''}`}
+                  className={`tarosa-canvas-bg flex-1 flex overflow-hidden ${isMobilePortrait ? 'p-3' : 'p-8'} relative ${
+                    activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''
+                  }`}
                 >
                 <div
                   style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}
@@ -6739,25 +6993,13 @@
                         width: canvasSize.width * zoom,
                         height: canvasSize.height * zoom
                       }}
-                      className="relative shadow-2xl shadow-pink-500/20 ring-1 ring-slate-700/80 rounded-sm overflow-hidden shrink-0"
+                      className="relative shadow-2xl shadow-pink-500/20 ring-1 ring-slate-700/80 rounded-sm shrink-0"
                     >
                       <canvas
                         ref={viewportCanvasRef}
                         width={canvasSize.width}
                         height={canvasSize.height}
-                        onMouseDown={handlePointerDown}
-                        onMouseMove={handlePointerMove}
-                        onMouseUp={handlePointerUp}
-                        onMouseLeave={() => {
-                          cursorPosRef.current.visible = false;
-                          setRulerCursor({ x: -1, y: -1 });
-                          handlePointerUp();
-                          renderMainViewport();
-                        }}
-                        onTouchStart={handlePointerDown}
-                        onTouchMove={handlePointerMove}
-                        onTouchEnd={handlePointerUp}
-                        className={`w-full h-full block ${
+                        className={`w-full h-full block rounded-sm ${
                           activeTool === 'hand'
                             ? 'cursor-grab active:cursor-grabbing'
                             : activeTool === 'move'
@@ -6767,6 +7009,111 @@
                             : 'cursor-none'
                         }`}
                       />
+
+                      {/* キャンバス外へも自由にはみ出して表示・操作できる選択枠＆ハンドルSVGオーバーレイ */}
+                      {activeTool !== 'crop' && (() => {
+                        const selectedVisible = layers.filter(l => l.visible && selectedLayerIds.includes(l.id));
+                        const invZ = Math.max(0.15, Math.min(2.5, 1 / zoom));
+                        const strokeW = 1.6 * invZ;
+                        const handleR = 6.2 * invZ;
+                        const sqHalf = 4.6 * invZ;
+                        const rotStem = 22 * invZ;
+                        const dash = `${6 * invZ} ${4 * invZ}`;
+
+                        if (selectedVisible.length > 1) {
+                          const gbox = getGroupBoundingBox(selectedVisible);
+                          if (!gbox) return null;
+                          const { cx, cy, w: sw, h: sh } = gbox;
+                          return (
+                            <svg
+                              viewBox={`0 0 ${canvasSize.width} ${canvasSize.height}`}
+                              style={{ overflow: 'visible', pointerEvents: 'none' }}
+                              className="absolute inset-0 w-full h-full z-10"
+                            >
+                              <g transform={`translate(${cx}, ${cy})`}>
+                                <rect x={-sw / 2} y={-sh / 2} width={sw} height={sh} fill="none" stroke="#A855F7" strokeWidth={strokeW * 1.2} strokeDasharray={dash} />
+                                <line x1={0} y1={-sh / 2} x2={0} y2={-sh / 2 - rotStem} stroke="#A855F7" strokeWidth={strokeW} />
+                                <circle cx={0} cy={-sh / 2 - rotStem} r={handleR} fill="#10B981" stroke="#FFFFFF" strokeWidth={strokeW} />
+                                {[[-sw / 2, -sh / 2], [sw / 2, -sh / 2], [-sw / 2, sh / 2], [sw / 2, sh / 2]].map(([hx, hy], i) => (
+                                  <circle key={`gc-${i}`} cx={hx} cy={hy} r={handleR} fill="#0284C7" stroke="#FFFFFF" strokeWidth={strokeW} />
+                                ))}
+                                {[[sw / 2, 0], [-sw / 2, 0], [0, sh / 2], [0, -sh / 2]].map(([hx, hy], i) => (
+                                  <rect key={`gs-${i}`} x={hx - sqHalf} y={hy - sqHalf} width={sqHalf * 2} height={sqHalf * 2} fill="#22D3EE" stroke="#0F172A" strokeWidth={strokeW * 0.9} />
+                                ))}
+                              </g>
+                            </svg>
+                          );
+                        }
+
+                        if (!activeLayer || !activeLayer.visible) return null;
+                        const { sx, sy } = getLayerScale(activeLayer);
+                        const sw = activeLayer.width * sx;
+                        const sh = activeLayer.height * sy;
+                        const meshHandles = (activeLayer.warp?.meshEnabled && activeTool === 'move') ? getWarpMeshHandles(activeLayer) : [];
+                        const shapeHandles = (activeLayer.type === 'shape' && activeTool === 'move') ? getShapeEditHandles(activeLayer) : [];
+
+                        return (
+                          <svg
+                            viewBox={`0 0 ${canvasSize.width} ${canvasSize.height}`}
+                            style={{ overflow: 'visible', pointerEvents: 'none' }}
+                            className="absolute inset-0 w-full h-full z-10"
+                          >
+                            <g transform={`translate(${activeLayer.x}, ${activeLayer.y}) rotate(${activeLayer.rotation || 0})`}>
+                              <rect x={-sw / 2} y={-sh / 2} width={sw} height={sh} fill="none" stroke="#38BDF8" strokeWidth={strokeW} strokeDasharray={dash} />
+                              <line x1={0} y1={-sh / 2} x2={0} y2={-sh / 2 - rotStem} stroke="#38BDF8" strokeWidth={strokeW} />
+                              <circle cx={0} cy={-sh / 2 - rotStem} r={handleR} fill="#10B981" stroke="#FFFFFF" strokeWidth={strokeW} />
+                              {[[-sw / 2, -sh / 2], [sw / 2, -sh / 2], [-sw / 2, sh / 2], [sw / 2, sh / 2]].map(([hx, hy], i) => (
+                                <circle key={`c-${i}`} cx={hx} cy={hy} r={handleR} fill="#0284C7" stroke="#FFFFFF" strokeWidth={strokeW} />
+                              ))}
+                              {[[sw / 2, 0], [-sw / 2, 0], [0, sh / 2], [0, -sh / 2]].map(([hx, hy], i) => (
+                                <rect key={`s-${i}`} x={hx - sqHalf} y={hy - sqHalf} width={sqHalf * 2} height={sqHalf * 2} fill="#22D3EE" stroke="#0F172A" strokeWidth={strokeW * 0.9} />
+                              ))}
+
+                              {/* 3×3自由メッシュ制御点（キャンバス外へも自由に表示） */}
+                              {meshHandles.length === 9 && (
+                                <g>
+                                  {[0, 1, 2].map(r => (
+                                    <path
+                                      key={`mr-${r}`}
+                                      d={`M ${meshHandles[r * 3].rx} ${meshHandles[r * 3].ry} Q ${meshHandles[r * 3 + 1].rx} ${meshHandles[r * 3 + 1].ry} ${meshHandles[r * 3 + 2].rx} ${meshHandles[r * 3 + 2].ry}`}
+                                      fill="none" stroke="rgba(232, 121, 249, 0.85)" strokeWidth={strokeW} strokeDasharray={`${4 * invZ} ${3 * invZ}`}
+                                    />
+                                  ))}
+                                  {[0, 1, 2].map(c => (
+                                    <path
+                                      key={`mc-${c}`}
+                                      d={`M ${meshHandles[c].rx} ${meshHandles[c].ry} Q ${meshHandles[3 + c].rx} ${meshHandles[3 + c].ry} ${meshHandles[6 + c].rx} ${meshHandles[6 + c].ry}`}
+                                      fill="none" stroke="rgba(232, 121, 249, 0.85)" strokeWidth={strokeW} strokeDasharray={`${4 * invZ} ${3 * invZ}`}
+                                    />
+                                  ))}
+                                  {meshHandles.map(h => (
+                                    <circle key={`mh-${h.idx}`} cx={h.rx} cy={h.ry} r={handleR * 1.05} fill="#D946EF" stroke="#FFFFFF" strokeWidth={strokeW * 1.2} />
+                                  ))}
+                                </g>
+                              )}
+
+                              {/* 図形専用ハンドル（しっぽ・矢印先端・個別トゲ：キャンバス外まで無制限に伸ばせる） */}
+                              {shapeHandles.map(h => {
+                                const isSel = h.kind === 'spike' && h.spikeIndex === selectedSpikeIndex;
+                                if (h.kind === 'tail' || h.kind === 'arrow_head') {
+                                  return <circle key={h.id} cx={h.rx} cy={h.ry} r={handleR * 1.15} fill="#F97316" stroke="#FFFFFF" strokeWidth={strokeW * 1.2} />;
+                                }
+                                return (
+                                  <circle
+                                    key={h.id}
+                                    cx={h.rx}
+                                    cy={h.ry}
+                                    r={isSel ? handleR * 1.15 : handleR * 0.8}
+                                    fill={isSel ? '#F97316' : '#FACC15'}
+                                    stroke={isSel ? '#FFFFFF' : '#0F172A'}
+                                    strokeWidth={isSel ? strokeW * 1.2 : strokeW * 0.8}
+                                  />
+                                );
+                              })}
+                            </g>
+                          </svg>
+                        );
+                      })()}
                     </div>
                   </div>
                 </div>
