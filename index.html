@@ -149,6 +149,28 @@
       filter: brightness(1.06);
       transform: translateY(-0.5px);
     }
+
+    /* カラーピッカー全般にクッキリした枠線（白や淡色でも背景に溶け込まない） */
+    input[type="color"] {
+      border: 1.5px solid #C89BB8 !important;
+      border-radius: 7px !important;
+      padding: 2px !important;
+      background-color: #FFFFFF !important;
+      box-shadow: 0 1px 3px rgba(82, 53, 97, 0.16), inset 0 0 0 1px rgba(82, 53, 97, 0.14) !important;
+    }
+    input[type="color"]::-webkit-color-swatch-wrapper {
+      padding: 0;
+    }
+    input[type="color"]::-webkit-color-swatch {
+      border: 1px solid rgba(82, 53, 97, 0.28);
+      border-radius: 4px;
+    }
+    .tarosa-transparent-swatch {
+      background-image:
+        linear-gradient(135deg, transparent 44%, #E11D48 44%, #E11D48 56%, transparent 56%),
+        repeating-conic-gradient(#cbd5e1 0% 25%, #ffffff 0% 50%);
+      background-size: 100% 100%, 8px 8px;
+    }
   </style>
 <script id="__vb_appearance" type="application/json">[{"ref":"#root > div.flex.flex-col.h-screen.w-screen.bg-slate-950.text-slate-100.font-sans.select-none.overflow-hidden > header.tarosa-header.h-16.px-4.flex.items-center.justify-between.shrink-0.z-20 > div.flex.items-center.gap-3 > div.h-12.w-14.flex.items-center.justify-center.shrink-0 > img.max-h-12.max-w-14.object-contain.drop-shadow-\\[0_2px_6px_rgba\\(236\\,72\\,153\\,0\\.35\\)\\]","key":"[\"#root > div.flex.flex-col.h-screen.w-screen.bg-slate-950.text-slate-100.font-sans.select-none.overflow-hidden > header.tarosa-header.h-16.px-4.flex.items-center.justify-between.shrink-0.z-20 > div.flex.items-center.gap-3 > div.h-12.w-14.flex.items-center.justify-center.shrink-0 > img.max-h-12.max-w-14.object-contain.drop-shadow-\\\\[0_2px_6px_rgba\\\\(236\\\\,72\\\\,153\\\\,0\\\\.35\\\\)\\\\]\",\"\",\"\"]","styles":{"transform":"matrix(1.47, 0, 0, 1.47, 0, 0)","position":"relative","left":"17.2266px","top":"9.50781px"},"attrs":{}}]</script><link rel="apple-touch-icon" href="./apple-touch-icon.png"></head>
 <body class="tarosa-theme antialiased overflow-hidden select-none">
@@ -1066,9 +1088,9 @@
       }
     ];
 
-    // HEXまたはRGBA色文字列に不透明度を適用するヘルパー
+    // HEXまたはRGBA色文字列に不透明度を適用するヘルパー（transparent / none 対応）
     const colorWithAlpha = (color, opacity = 1) => {
-      if (!color) return `rgba(0,0,0,${opacity})`;
+      if (!color || color === 'transparent' || color === 'none') return 'rgba(0,0,0,0)';
       if (color.startsWith('rgba') || color.startsWith('rgb')) return color;
       const clean = color.replace('#', '');
       if (clean.length === 6) {
@@ -1081,19 +1103,21 @@
       return color;
     };
 
-    // 塗りスタイル（単色・線形グラデ角度対応・放射グラデ・3色対応）を生成する共通ヘルパー
+    // 塗りスタイル（単色・線形グラデ角度対応・放射グラデ・3色・塗りなし透明対応）を生成する共通ヘルパー
     const createFillStyleForRect = (ctx, style, cx, cy, spanW, spanH) => {
       const fillType = style.fillType || 'solid';
-      if (fillType === 'solid') return style.color1 || '#FFFFFF';
+      if (fillType === 'none') return 'rgba(0,0,0,0)';
+      const normColor = (c, fallback) => (c === 'transparent' || c === 'none') ? 'rgba(0,0,0,0)' : (c || fallback);
+      if (fillType === 'solid') return normColor(style.color1, '#FFFFFF');
 
       if (fillType === 'radial') {
         const radius = Math.max(10, Math.max(spanW, spanH) * 0.65);
         const grad = ctx.createRadialGradient(cx, cy, radius * 0.05, cx, cy, radius);
-        grad.addColorStop(0, style.color1 || '#FFFFFF');
+        grad.addColorStop(0, normColor(style.color1, '#FFFFFF'));
         if (style.useMidColor && style.colorMid) {
-          grad.addColorStop(0.5, style.colorMid);
+          grad.addColorStop(0.5, normColor(style.colorMid, '#FACC15'));
         }
-        grad.addColorStop(1, style.color2 || '#000000');
+        grad.addColorStop(1, normColor(style.color2, '#000000'));
         return grad;
       }
 
@@ -1107,11 +1131,11 @@
         cx - dx * halfLen, cy - dy * halfLen,
         cx + dx * halfLen, cy + dy * halfLen
       );
-      grad.addColorStop(0, style.color1 || '#FFFFFF');
+      grad.addColorStop(0, normColor(style.color1, '#FFFFFF'));
       if (style.useMidColor && style.colorMid) {
-        grad.addColorStop(0.5, style.colorMid);
+        grad.addColorStop(0.5, normColor(style.colorMid, '#FACC15'));
       }
-      grad.addColorStop(1, style.color2 || '#000000');
+      grad.addColorStop(1, normColor(style.color2, '#000000'));
       return grad;
     };
 
@@ -1206,7 +1230,16 @@
       fCtx.textAlign = 'center';
       fCtx.textBaseline = 'middle';
 
-      if (textStyle.fillType === 'image' && layer.fillImageElement) {
+      if (textStyle.fillType === 'none' || (textStyle.fillType === 'solid' && textStyle.color1 === 'transparent')) {
+        // 塗りなし（透明）：文字内部を透明に抜いてフチどりだけを残す（袋文字）
+        bCtx.save();
+        bCtx.globalCompositeOperation = 'destination-out';
+        bCtx.fillStyle = '#FFFFFF';
+        lines.forEach((line, i) => {
+          bCtx.fillText(line, centerX, startY + i * lineHeight);
+        });
+        bCtx.restore();
+      } else if (textStyle.fillType === 'image' && layer.fillImageElement) {
         // 文字シルエットを描画し、source-in で画像を文字の形にくり抜く
         fCtx.fillStyle = '#FFFFFF';
         lines.forEach((line, i) => {
@@ -1515,8 +1548,10 @@
         ctx.closePath();
       };
 
+      const isNoFill = s.fillType === 'none' || (s.fillType === 'solid' && s.color1 === 'transparent');
       const useImageFill = s.fillType === 'image' && layer.fillImageElement;
       const fillCurrentPath = () => {
+        if (isNoFill) return;
         if (useImageFill) {
           ctx.save();
           ctx.clip();
@@ -1591,10 +1626,20 @@
           ctx.stroke();
           ctx.restore();
         }
-        // 2. 上から塗りでシームレスに覆う（画像切抜にも対応）
-        if (len > 4) { traceTail(); fillCurrentPath(); }
-        drawBodyPathFn();
-        fillCurrentPath();
+        // 2. 上から塗りでシームレスに覆う（塗りなし時は内側を透明に切り抜く）
+        if (isNoFill) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = '#FFFFFF';
+          if (len > 4) { traceTail(); ctx.fill(); }
+          drawBodyPathFn();
+          ctx.fill();
+          ctx.restore();
+        } else {
+          if (len > 4) { traceTail(); fillCurrentPath(); }
+          drawBodyPathFn();
+          fillCurrentPath();
+        }
       };
 
       switch (s.shapeType) {
@@ -2632,6 +2677,10 @@
 
     function App() {
       const [layers, setLayers] = useState([]);
+      const [layerFolders, setLayerFolders] = useState([]); // [{ id, name, collapsed }]
+      const [dragLayerKey, setDragLayerKey] = useState(null); // layerId または 'folder:<folderId>'
+      const [dragOverLayerId, setDragOverLayerId] = useState(null);
+      const touchDragRef = useRef({ active: false, sourceKey: null });
       const [activeLayerId, setActiveLayerId] = useState(null);
       const [selectedLayerIds, setSelectedLayerIds] = useState([]); // 複数選択対応
       const [activeTool, setActiveTool] = useState('move');
@@ -5662,6 +5711,7 @@
               rotation: l.rotation || 0,
               width: l.width,
               height: l.height,
+              folderId: l.folderId || null,
               warp: l.warp ? JSON.parse(JSON.stringify(l.warp)) : undefined
             };
             if (l.type === 'image') {
@@ -5707,6 +5757,7 @@
             bgPreviewMode,
             activeLayerId,
             savedStamps,
+            layerFolders,
             layers: serializedLayers
           };
 
@@ -5811,6 +5862,7 @@
           if (data.canvasDpi) setCanvasDpi(Number(data.canvasDpi) || 72);
           if (data.bgPreviewMode) setBgPreviewMode(data.bgPreviewMode);
           if (Array.isArray(data.savedStamps)) setSavedStamps(data.savedStamps);
+          setLayerFolders(Array.isArray(data.layerFolders) ? data.layerFolders : []);
 
           setLayers(finalLayers);
           const nextActive = finalLayers.some(l => l.id === data.activeLayerId)
@@ -5839,6 +5891,119 @@
           copy.splice(targetIdx, 0, item);
           return copy;
         });
+      };
+
+      // ドラッグ＆ドロップ（PC・タッチ共通）でレイヤー／フォルダの重なり順を入れ替え
+      const reorderLayerByDrop = (sourceKey, targetLayerId) => {
+        if (!sourceKey || !targetLayerId) return;
+        pushHistoryState();
+        if (sourceKey.startsWith('folder:')) {
+          const fId = sourceKey.slice(7);
+          setLayers(prev => {
+            const targetLayer = prev.find(l => l.id === targetLayerId);
+            if (!targetLayer || targetLayer.folderId === fId) return prev;
+            const folderItems = prev.filter(l => l.folderId === fId);
+            if (folderItems.length === 0) return prev;
+            const remaining = prev.filter(l => l.folderId !== fId);
+            const tIdx = remaining.findIndex(l => l.id === targetLayerId);
+            if (tIdx === -1) return prev;
+            remaining.splice(tIdx, 0, ...folderItems);
+            return remaining;
+          });
+          showToast('フォルダの重なり順を移動しました');
+          return;
+        }
+        if (sourceKey === targetLayerId) return;
+        setLayers(prev => {
+          const sIdx = prev.findIndex(l => l.id === sourceKey);
+          const tIdx = prev.findIndex(l => l.id === targetLayerId);
+          if (sIdx === -1 || tIdx === -1) return prev;
+          const targetFolderId = prev[tIdx].folderId || null;
+          const copy = [...prev];
+          const [moved] = copy.splice(sIdx, 1);
+          const nextItem = { ...moved, folderId: targetFolderId };
+          const insertIdx = copy.findIndex(l => l.id === targetLayerId);
+          copy.splice(sIdx < tIdx ? insertIdx + 1 : insertIdx, 0, nextItem);
+          return copy;
+        });
+      };
+
+      // 選択中の複数レイヤーを新規フォルダにまとめる
+      const handleGroupSelectedToFolder = () => {
+        if (selectedLayerIds.length < 2) {
+          showToast('フォルダにまとめるには2つ以上のレイヤーを選択してください');
+          return;
+        }
+        pushHistoryState();
+        const newFolderId = 'folder-' + Date.now();
+        const newFolderName = `フォルダ ${layerFolders.length + 1}`;
+        setLayerFolders(prev => [...prev, { id: newFolderId, name: newFolderName, collapsed: false }]);
+        setLayers(prev => {
+          const selSet = new Set(selectedLayerIds);
+          const firstIdx = prev.findIndex(l => selSet.has(l.id));
+          if (firstIdx === -1) return prev;
+          const grouped = prev.filter(l => selSet.has(l.id)).map(l => ({ ...l, folderId: newFolderId }));
+          const others = prev.filter(l => !selSet.has(l.id));
+          const insertAt = Math.min(firstIdx, others.length);
+          others.splice(insertAt, 0, ...grouped);
+          return others;
+        });
+        showToast(`選択した ${selectedLayerIds.length} レイヤーを「${newFolderName}」にまとめました`);
+      };
+
+      const handleToggleFolderCollapse = (folderId) => {
+        setLayerFolders(prev => prev.map(f => f.id === folderId ? { ...f, collapsed: !f.collapsed } : f));
+      };
+
+      const handleToggleFolderVisibility = (folderId) => {
+        const members = layers.filter(l => l.folderId === folderId);
+        if (members.length === 0) return;
+        const anyVisible = members.some(l => l.visible);
+        const nextVis = !anyVisible;
+        setLayers(prev => prev.map(l => l.folderId === folderId ? { ...l, visible: nextVis } : l));
+        const folder = layerFolders.find(f => f.id === folderId);
+        showToast(`「${folder?.name || 'フォルダ'}」内の ${members.length} レイヤーを${nextVis ? '表示' : '非表示'}にしました`);
+      };
+
+      const handleSelectFolderLayers = (folderId) => {
+        const ids = layers.filter(l => l.folderId === folderId).map(l => l.id);
+        if (ids.length === 0) return;
+        setActiveLayerId(ids[0]);
+        setSelectedLayerIds(ids);
+      };
+
+      const handleRenameFolder = (folderId) => {
+        const target = layerFolders.find(f => f.id === folderId);
+        if (!target) return;
+        const next = window.prompt('フォルダ名を入力してください', target.name);
+        if (next && next.trim()) {
+          setLayerFolders(prev => prev.map(f => f.id === folderId ? { ...f, name: next.trim() } : f));
+        }
+      };
+
+      const handleUngroupFolder = (folderId) => {
+        pushHistoryState();
+        setLayers(prev => prev.map(l => l.folderId === folderId ? { ...l, folderId: null } : l));
+        setLayerFolders(prev => prev.filter(f => f.id !== folderId));
+        showToast('フォルダを解除しました（中身は残ります）');
+      };
+
+      const handleDeleteFolder = (folderId) => {
+        pushHistoryState();
+        const memberIds = new Set(layers.filter(l => l.folderId === folderId).map(l => l.id));
+        setLayers(prev => {
+          const filtered = prev.filter(l => !memberIds.has(l.id));
+          if (memberIds.has(activeLayerId)) {
+            const nextActive = filtered[0]?.id || null;
+            setActiveLayerId(nextActive);
+            setSelectedLayerIds(nextActive ? [nextActive] : []);
+          } else {
+            setSelectedLayerIds(sPrev => sPrev.filter(id => !memberIds.has(id)));
+          }
+          return filtered;
+        });
+        setLayerFolders(prev => prev.filter(f => f.id !== folderId));
+        showToast('フォルダと中のレイヤーを削除しました');
       };
 
       const deleteLayer = (id) => {
@@ -7381,13 +7546,14 @@
                               className="w-full accent-sky-400"
                             />
 
-                            {/* 塗りタイプ切替 */}
-                            <div className="grid grid-cols-4 gap-1">
+                            {/* 塗りタイプ切替（塗りなし透明対応） */}
+                            <div className="grid grid-cols-5 gap-1">
                               {[
                                 { id: 'solid', label: '単色' },
                                 { id: 'gradient', label: '線形' },
                                 { id: 'radial', label: '放射' },
-                                { id: 'image', label: '画像切抜' }
+                                { id: 'image', label: '画像切抜' },
+                                { id: 'none', label: '塗りなし' }
                               ].map(ft => (
                                 <button
                                   key={ft.id}
@@ -7406,8 +7572,13 @@
                               ))}
                             </div>
 
-                            {/* 画像くり抜き塗り専用パネル */}
-                            {activeLayer.textStyle.fillType === 'image' ? (
+                            {/* 塗りなし（透明）案内 */}
+                            {activeLayer.textStyle.fillType === 'none' ? (
+                              <div className="p-2.5 rounded-lg bg-slate-900/90 border border-pink-300/60 flex items-center gap-2 text-[11px] text-slate-300">
+                                <span className="w-6 h-6 rounded border border-slate-400 shrink-0 tarosa-transparent-swatch" />
+                                <span>塗りなし（透明）に設定中です。フチどりや影だけが表示されます。</span>
+                              </div>
+                            ) : activeLayer.textStyle.fillType === 'image' ? (
                               <div className="p-2.5 rounded-lg bg-slate-900/90 border border-pink-300/60 space-y-2.5">
                                 <div className="flex items-center justify-between">
                                   <span className="text-[11px] font-semibold text-sky-300">画像レイヤーを文字の形でくり抜く</span>
@@ -7507,33 +7678,57 @@
                               </div>
                             ) : (
                               <>
-                            {/* カラーピッカー群 */}
+                            {/* カラーピッカー群（各色に透明切替ボタン付き） */}
                             <div className="flex items-center gap-2">
-                              <div className="flex items-center gap-1.5 flex-1">
+                              <div className="flex items-center gap-1 flex-1">
                                 <input
                                   type="color"
-                                  value={activeLayer.textStyle.color1}
+                                  value={(activeLayer.textStyle.color1 || '#FFFFFF').startsWith('#') ? activeLayer.textStyle.color1 : '#FFFFFF'}
                                   onChange={(e) => updateTextLayer(l => ({
                                     ...l,
                                     textStyle: { ...l.textStyle, color1: e.target.value }
                                   }))}
-                                  className="w-8 h-8 rounded cursor-pointer bg-transparent"
+                                  className="w-8 h-8 rounded cursor-pointer bg-transparent shrink-0"
                                 />
-                                <span className="text-[10px] text-slate-300">{activeLayer.textStyle.fillType === 'solid' ? '文字色' : '開始色'}</span>
+                                <button
+                                  onClick={() => updateTextLayer(l => ({
+                                    ...l,
+                                    textStyle: { ...l.textStyle, color1: l.textStyle.color1 === 'transparent' ? '#FFFFFF' : 'transparent' }
+                                  }))}
+                                  className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
+                                    activeLayer.textStyle.color1 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
+                                  }`}
+                                  title="透明（塗りなし）を切り替え"
+                                />
+                                <span className="text-[10px] text-slate-300 truncate">
+                                  {activeLayer.textStyle.color1 === 'transparent' ? '透明' : (activeLayer.textStyle.fillType === 'solid' ? '文字色' : '開始色')}
+                                </span>
                               </div>
 
                               {activeLayer.textStyle.fillType !== 'solid' && (
-                                <div className="flex items-center gap-1.5 flex-1">
+                                <div className="flex items-center gap-1 flex-1">
                                   <input
                                     type="color"
-                                    value={activeLayer.textStyle.color2}
+                                    value={(activeLayer.textStyle.color2 || '#000000').startsWith('#') ? activeLayer.textStyle.color2 : '#000000'}
                                     onChange={(e) => updateTextLayer(l => ({
                                       ...l,
                                       textStyle: { ...l.textStyle, color2: e.target.value }
                                     }))}
-                                    className="w-8 h-8 rounded cursor-pointer bg-transparent"
+                                    className="w-8 h-8 rounded cursor-pointer bg-transparent shrink-0"
                                   />
-                                  <span className="text-[10px] text-slate-300">終了色</span>
+                                  <button
+                                    onClick={() => updateTextLayer(l => ({
+                                      ...l,
+                                      textStyle: { ...l.textStyle, color2: l.textStyle.color2 === 'transparent' ? '#000000' : 'transparent' }
+                                    }))}
+                                    className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
+                                      activeLayer.textStyle.color2 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
+                                    }`}
+                                    title="終了色を透明に切り替え"
+                                  />
+                                  <span className="text-[10px] text-slate-300 truncate">
+                                    {activeLayer.textStyle.color2 === 'transparent' ? '透明' : '終了色'}
+                                  </span>
                                 </div>
                               )}
                             </div>
@@ -8253,14 +8448,15 @@
                             </div>
                           )}
 
-                          {/* 塗りタイプ＆色＆グラデ角度＆画像切抜 */}
+                          {/* 塗りタイプ＆色＆グラデ角度＆画像切抜＆塗りなし */}
                           <div className="pt-1 border-t border-slate-700/60 space-y-2">
-                            <div className="grid grid-cols-4 gap-1">
+                            <div className="grid grid-cols-5 gap-1">
                               {[
                                 { id: 'solid', label: '単色' },
                                 { id: 'gradient', label: '線形' },
                                 { id: 'radial', label: '放射' },
-                                { id: 'image', label: '画像切抜' }
+                                { id: 'image', label: '画像切抜' },
+                                { id: 'none', label: '塗りなし' }
                               ].map(ft => (
                                 <button
                                   key={ft.id}
@@ -8276,7 +8472,12 @@
                               ))}
                             </div>
 
-                            {activeLayer.shapeStyle.fillType === 'image' ? (
+                            {activeLayer.shapeStyle.fillType === 'none' ? (
+                              <div className="p-2.5 rounded-lg bg-slate-900/90 border border-pink-300/60 flex items-center gap-2 text-[11px] text-slate-300">
+                                <span className="w-6 h-6 rounded border border-slate-400 shrink-0 tarosa-transparent-swatch" />
+                                <span>塗りなし（透明）に設定中です。フチ線や影だけが表示されます。</span>
+                              </div>
+                            ) : activeLayer.shapeStyle.fillType === 'image' ? (
                               <div className="p-2.5 rounded-lg bg-slate-900/90 border border-pink-300/60 space-y-2.5">
                                 <div className="flex items-center justify-between">
                                   <span className="text-[11px] font-semibold text-emerald-300">画像を図形の形でくり抜く</span>
@@ -8382,19 +8583,43 @@
                                   type="color"
                                   value={(activeLayer.shapeStyle.color1 || '#FFFFFF').startsWith('#') ? activeLayer.shapeStyle.color1 : '#0F172A'}
                                   onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, color1: e.target.value } }))}
-                                  className="w-7 h-7 rounded cursor-pointer bg-transparent"
+                                  className="w-7 h-7 rounded cursor-pointer bg-transparent shrink-0"
                                 />
-                                <span className="text-[10px] text-slate-300">塗り色1</span>
+                                <button
+                                  onClick={() => updateShapeLayer(l => ({
+                                    ...l,
+                                    shapeStyle: { ...l.shapeStyle, color1: l.shapeStyle.color1 === 'transparent' ? '#FFFFFF' : 'transparent' }
+                                  }))}
+                                  className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
+                                    activeLayer.shapeStyle.color1 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
+                                  }`}
+                                  title="塗り色1を透明（塗りなし）に切り替え"
+                                />
+                                <span className="text-[10px] text-slate-300 truncate">
+                                  {activeLayer.shapeStyle.color1 === 'transparent' ? '透明' : '塗り色1'}
+                                </span>
                               </div>
                               {activeLayer.shapeStyle.fillType !== 'solid' && (
                                 <div className="flex items-center gap-1 flex-1">
                                   <input
                                     type="color"
-                                    value={activeLayer.shapeStyle.color2 || '#000000'}
+                                    value={(activeLayer.shapeStyle.color2 || '#000000').startsWith('#') ? activeLayer.shapeStyle.color2 : '#000000'}
                                     onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, color2: e.target.value } }))}
-                                    className="w-7 h-7 rounded cursor-pointer bg-transparent"
+                                    className="w-7 h-7 rounded cursor-pointer bg-transparent shrink-0"
                                   />
-                                  <span className="text-[10px] text-slate-300">塗り色2</span>
+                                  <button
+                                    onClick={() => updateShapeLayer(l => ({
+                                      ...l,
+                                      shapeStyle: { ...l.shapeStyle, color2: l.shapeStyle.color2 === 'transparent' ? '#000000' : 'transparent' }
+                                    }))}
+                                    className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
+                                      activeLayer.shapeStyle.color2 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
+                                    }`}
+                                    title="塗り色2を透明に切り替え"
+                                  />
+                                  <span className="text-[10px] text-slate-300 truncate">
+                                    {activeLayer.shapeStyle.color2 === 'transparent' ? '透明' : '塗り色2'}
+                                  </span>
                                 </div>
                               )}
                             </div>
@@ -8700,15 +8925,27 @@
                       </button>
                     </div>
 
-                    <button
-                      onClick={handleMergeSelectedLayers}
-                      disabled={selectedLayerIds.length < 2}
-                      className="px-2 py-1 rounded bg-purple-600/30 hover:bg-purple-600/50 disabled:opacity-30 border border-purple-500/40 text-purple-200 font-medium flex items-center gap-1 transition"
-                      title="選択している複数のレイヤーを1枚の透過画像レイヤーに統合します"
-                    >
-                      <Combine className="w-3 h-3 text-purple-300" />
-                      <span>選択を結合 ({selectedLayerIds.length})</span>
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={handleGroupSelectedToFolder}
+                        disabled={selectedLayerIds.length < 2}
+                        className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 disabled:opacity-30 border border-amber-500/40 text-amber-300 font-medium flex items-center gap-1 transition"
+                        title="選択中の複数レイヤーをフォルダにまとめます"
+                      >
+                        <FolderOpenIcon className="w-3 h-3 text-amber-400" />
+                        <span>フォルダ化</span>
+                      </button>
+
+                      <button
+                        onClick={handleMergeSelectedLayers}
+                        disabled={selectedLayerIds.length < 2}
+                        className="px-2 py-1 rounded bg-purple-600/30 hover:bg-purple-600/50 disabled:opacity-30 border border-purple-500/40 text-purple-200 font-medium flex items-center gap-1 transition"
+                        title="選択している複数のレイヤーを1枚の透過画像レイヤーに統合します"
+                      >
+                        <Combine className="w-3 h-3 text-purple-300" />
+                        <span>結合 ({selectedLayerIds.length})</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* 整列・均等分布・指定距離配置パネル */}
@@ -8813,107 +9050,306 @@
                   )}
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+                <div
+                  className="flex-1 overflow-y-auto p-2 space-y-1.5"
+                  style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
+                >
                   {layers.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-center p-4 text-slate-500 text-xs space-y-1.5">
                       <Layers className="w-6 h-6 text-slate-600" />
                       <p>レイヤーがありません</p>
                       <p className="text-[10px]">上部のボタンから画像やテキストを追加できます</p>
                     </div>
-                  ) : layers.map((layer, index) => {
-                    const isPrimary = layer.id === activeLayerId;
-                    const isMultiSelected = selectedLayerIds.includes(layer.id);
-                    return (
-                      <div
-                        key={layer.id}
-                        onClick={(e) => handleSelectLayer(layer.id, e)}
-                        className={`p-2 rounded-xl border flex items-center gap-2 cursor-pointer transition ${
-                          isPrimary
-                            ? 'bg-sky-500/20 border-sky-400 text-white shadow-sm'
-                            : isMultiSelected
-                            ? 'bg-purple-500/15 border-purple-500/60 text-purple-100'
-                            : 'bg-slate-900/90 border-slate-800/90 text-slate-300 hover:bg-slate-800/70'
-                        }`}
-                      >
-                        {/* 複数選択用チェックボックス */}
-                        <button
-                          onClick={(e) => toggleLayerCheckbox(layer.id, e)}
-                          className="text-slate-400 hover:text-white p-0.5"
-                          title="クリックで複数選択に追加・解除 (Ctrl+クリック / Shift+クリック対応)"
-                        >
-                          {isMultiSelected ? (
-                            <CheckSquare className={`w-4 h-4 ${isPrimary ? 'text-sky-400' : 'text-purple-400'}`} />
-                          ) : (
-                            <Square className="w-4 h-4 text-slate-600" />
-                          )}
-                        </button>
+                  ) : (() => {
+                    const renderedFolders = new Set();
+                    return layers.map((layer, index) => {
+                      const folder = layer.folderId ? layerFolders.find(f => f.id === layer.folderId) : null;
+                      const showFolderHeader = folder && !renderedFolders.has(folder.id);
+                      if (showFolderHeader) renderedFolders.add(folder.id);
+                      const folderMembers = showFolderHeader ? layers.filter(l => l.folderId === folder.id) : [];
+                      const folderAnyVisible = folderMembers.some(l => l.visible);
+                      const folderAllSelected = folderMembers.length > 0 && folderMembers.every(l => selectedLayerIds.includes(l.id));
 
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setLayers(prev => prev.map(l => l.id === layer.id ? { ...l, visible: !l.visible } : l));
-                          }}
-                          className="text-slate-400 hover:text-white p-0.5"
-                          title="表示 / 非表示"
-                        >
-                          {layer.visible ? <Eye className="w-4 h-4 text-sky-400" /> : <EyeOff className="w-4 h-4 text-slate-600" />}
-                        </button>
+                      const isPrimary = layer.id === activeLayerId;
+                      const isMultiSelected = selectedLayerIds.includes(layer.id);
+                      const isDragOver = dragOverLayerId === layer.id;
 
-                        <div className="w-9 h-9 rounded-lg bg-slate-950 border border-slate-700 flex items-center justify-center overflow-hidden shrink-0">
-                          {layer.type === 'text' ? (
-                            <Type className="w-4 h-4 text-amber-400" />
-                          ) : layer.type === 'shape' ? (
-                            <ShapesIcon className="w-4 h-4 text-emerald-400" />
-                          ) : (
-                            <ImageIcon className="w-4 h-4 text-sky-400" />
-                          )}
-                        </div>
-
-                        <div className="flex-1 min-w-0">
-                          <div className="text-xs font-medium truncate">{layer.name}</div>
-                          <div className="flex items-center gap-2 mt-1" onClick={(e) => e.stopPropagation()}>
-                            <span className="text-[10px] text-slate-400">不透明度</span>
-                            <input
-                              type="range" min="0" max="100"
-                              value={layer.opacity ?? 100}
-                              onChange={(e) => {
-                                const val = Number(e.target.value);
-                                setLayers(prev => prev.map(l => l.id === layer.id ? { ...l, opacity: val } : l));
+                      return (
+                        <React.Fragment key={layer.id}>
+                          {/* フォルダヘッダー行（ドラッグでフォルダ丸ごと並べ替え・開閉・一括表示/非表示・解除対応） */}
+                          {showFolderHeader && (
+                            <div
+                              data-layer-drop-id={layer.id}
+                              draggable
+                              onDragStart={(e) => {
+                                setDragLayerKey(`folder:${folder.id}`);
+                                e.dataTransfer.effectAllowed = 'move';
                               }}
-                              className="w-16 h-1 accent-sky-400"
-                            />
-                            <span className="text-[10px] font-mono text-slate-400">{layer.opacity ?? 100}%</span>
-                          </div>
-                        </div>
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setDragOverLayerId(layer.id);
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                reorderLayerByDrop(dragLayerKey, layer.id);
+                                setDragLayerKey(null);
+                                setDragOverLayerId(null);
+                              }}
+                              onDragEnd={() => {
+                                setDragLayerKey(null);
+                                setDragOverLayerId(null);
+                              }}
+                              onClick={() => handleSelectFolderLayers(folder.id)}
+                              className={`px-2 py-1.5 rounded-xl border flex items-center gap-1.5 cursor-pointer transition ${
+                                isDragOver ? 'ring-2 ring-pink-400 border-pink-400' : ''
+                              } ${
+                                folderAllSelected
+                                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                  : 'bg-amber-500/10 border-amber-500/35 text-slate-200 hover:bg-amber-500/15'
+                              }`}
+                            >
+                              {/* ドラッグハンドル（タッチ対応） */}
+                              <span
+                                onClick={(e) => e.stopPropagation()}
+                                onTouchStart={(e) => {
+                                  e.stopPropagation();
+                                  touchDragRef.current = { active: true, sourceKey: `folder:${folder.id}` };
+                                  setDragLayerKey(`folder:${folder.id}`);
+                                }}
+                                onTouchMove={(e) => {
+                                  if (!touchDragRef.current.active) return;
+                                  const t = e.touches[0];
+                                  const el = document.elementFromPoint(t.clientX, t.clientY)?.closest('[data-layer-drop-id]');
+                                  if (el) setDragOverLayerId(el.getAttribute('data-layer-drop-id'));
+                                }}
+                                onTouchEnd={() => {
+                                  if (touchDragRef.current.active && dragOverLayerId) {
+                                    reorderLayerByDrop(touchDragRef.current.sourceKey, dragOverLayerId);
+                                  }
+                                  touchDragRef.current = { active: false, sourceKey: null };
+                                  setDragLayerKey(null);
+                                  setDragOverLayerId(null);
+                                }}
+                                style={{ touchAction: 'none' }}
+                                className="cursor-grab active:cursor-grabbing text-slate-400 px-0.5 text-xs select-none"
+                                title="ドラッグしてフォルダごと重なり順を移動"
+                              >
+                                ⋮⋮
+                              </span>
 
-                        <div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={() => moveLayerOrder(layer.id, -1)}
-                            disabled={index === 0}
-                            className="p-1 rounded hover:bg-slate-700 disabled:opacity-25"
-                            title="前面へ移動"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => moveLayerOrder(layer.id, 1)}
-                            disabled={index === layers.length - 1}
-                            className="p-1 rounded hover:bg-slate-700 disabled:opacity-25"
-                            title="背面へ移動"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => deleteLayer(layer.id)}
-                            className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400"
-                            title="レイヤー削除 (Delete / Backspace)"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleFolderCollapse(folder.id);
+                                }}
+                                className="text-amber-400 hover:text-amber-300 px-0.5 text-xs font-bold"
+                                title={folder.collapsed ? 'フォルダを展開' : 'フォルダを折りたたむ'}
+                              >
+                                {folder.collapsed ? '▸' : '▾'}
+                              </button>
+
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleToggleFolderVisibility(folder.id);
+                                }}
+                                className="text-slate-400 hover:text-white p-0.5"
+                                title="フォルダ内を一括表示 / 非表示"
+                              >
+                                {folderAnyVisible ? <Eye className="w-3.5 h-3.5 text-amber-400" /> : <EyeOff className="w-3.5 h-3.5 text-slate-500" />}
+                              </button>
+
+                              <FolderOpenIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRenameFolder(folder.id);
+                                }}
+                                className="flex-1 text-xs font-bold truncate"
+                                title="クリックで中身を全選択 / ダブルクリックで名前変更"
+                              >
+                                {folder.name} ({folderMembers.length})
+                              </span>
+
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleUngroupFolder(folder.id);
+                                }}
+                                className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[9px] text-slate-300 shrink-0"
+                                title="中身を残したままフォルダを解除"
+                              >
+                                解除
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteFolder(folder.id);
+                                }}
+                                className="p-0.5 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 shrink-0"
+                                title="フォルダと中のレイヤーを削除"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+
+                          {/* レイヤー本体行（フォルダ折りたたみ時は非表示） */}
+                          {(!folder || !folder.collapsed) && (
+                            <div
+                              data-layer-drop-id={layer.id}
+                              draggable
+                              onDragStart={(e) => {
+                                setDragLayerKey(layer.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                              }}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setDragOverLayerId(layer.id);
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                reorderLayerByDrop(dragLayerKey, layer.id);
+                                setDragLayerKey(null);
+                                setDragOverLayerId(null);
+                              }}
+                              onDragEnd={() => {
+                                setDragLayerKey(null);
+                                setDragOverLayerId(null);
+                              }}
+                              onClick={(e) => handleSelectLayer(layer.id, e)}
+                              className={`p-2 rounded-xl border flex items-center gap-1.5 cursor-pointer transition ${
+                                folder ? 'ml-4' : ''
+                              } ${
+                                isDragOver ? 'ring-2 ring-pink-400 border-pink-400' : ''
+                              } ${
+                                dragLayerKey === layer.id ? 'opacity-50' : ''
+                              } ${
+                                isPrimary
+                                  ? 'bg-sky-500/20 border-sky-400 text-white shadow-sm'
+                                  : isMultiSelected
+                                  ? 'bg-purple-500/15 border-purple-500/60 text-purple-100'
+                                  : 'bg-slate-900/90 border-slate-800/90 text-slate-300 hover:bg-slate-800/70'
+                              }`}
+                            >
+                              {/* ドラッグ並べ替えハンドル（PC・iPad/iPhoneタッチ両対応） */}
+                              <span
+                                onClick={(e) => e.stopPropagation()}
+                                onTouchStart={(e) => {
+                                  e.stopPropagation();
+                                  touchDragRef.current = { active: true, sourceKey: layer.id };
+                                  setDragLayerKey(layer.id);
+                                }}
+                                onTouchMove={(e) => {
+                                  if (!touchDragRef.current.active) return;
+                                  const t = e.touches[0];
+                                  const el = document.elementFromPoint(t.clientX, t.clientY)?.closest('[data-layer-drop-id]');
+                                  if (el) setDragOverLayerId(el.getAttribute('data-layer-drop-id'));
+                                }}
+                                onTouchEnd={() => {
+                                  if (touchDragRef.current.active && dragOverLayerId) {
+                                    reorderLayerByDrop(touchDragRef.current.sourceKey, dragOverLayerId);
+                                  }
+                                  touchDragRef.current = { active: false, sourceKey: null };
+                                  setDragLayerKey(null);
+                                  setDragOverLayerId(null);
+                                }}
+                                style={{ touchAction: 'none' }}
+                                className="cursor-grab active:cursor-grabbing text-slate-400 px-0.5 text-xs select-none"
+                                title="ドラッグしてレイヤーの重なり順を入れ替え"
+                              >
+                                ⋮⋮
+                              </span>
+
+                              {/* 複数選択用チェックボックス */}
+                              <button
+                                onClick={(e) => toggleLayerCheckbox(layer.id, e)}
+                                className="text-slate-400 hover:text-white p-0.5"
+                                title="クリックで複数選択に追加・解除 (Ctrl+クリック / Shift+クリック対応)"
+                              >
+                                {isMultiSelected ? (
+                                  <CheckSquare className={`w-4 h-4 ${isPrimary ? 'text-sky-400' : 'text-purple-400'}`} />
+                                ) : (
+                                  <Square className="w-4 h-4 text-slate-600" />
+                                )}
+                              </button>
+
+                              {/* 表示／非表示ボタン（複数選択中はいずれかを押すと全選択レイヤーを一括切替） */}
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVisible = !layer.visible;
+                                  if (selectedLayerIds.length > 1 && selectedLayerIds.includes(layer.id)) {
+                                    setLayers(prev => prev.map(l => selectedLayerIds.includes(l.id) ? { ...l, visible: nextVisible } : l));
+                                    showToast(`選択中の ${selectedLayerIds.length} レイヤーをまとめて${nextVisible ? '表示' : '非表示'}にしました`);
+                                  } else {
+                                    setLayers(prev => prev.map(l => l.id === layer.id ? { ...l, visible: nextVisible } : l));
+                                  }
+                                }}
+                                className="text-slate-400 hover:text-white p-0.5"
+                                title="表示 / 非表示（複数選択中は一括切替）"
+                              >
+                                {layer.visible ? <Eye className="w-4 h-4 text-sky-400" /> : <EyeOff className="w-4 h-4 text-slate-600" />}
+                              </button>
+
+                              <div className="w-8 h-8 rounded-lg bg-slate-950 border border-slate-700 flex items-center justify-center overflow-hidden shrink-0">
+                                {layer.type === 'text' ? (
+                                  <Type className="w-4 h-4 text-amber-400" />
+                                ) : layer.type === 'shape' ? (
+                                  <ShapesIcon className="w-4 h-4 text-emerald-400" />
+                                ) : (
+                                  <ImageIcon className="w-4 h-4 text-sky-400" />
+                                )}
+                              </div>
+
+                              <div className="flex-1 min-w-0">
+                                <div className="text-xs font-medium truncate">{layer.name}</div>
+                                <div className="flex items-center gap-1.5 mt-1" onClick={(e) => e.stopPropagation()}>
+                                  <span className="text-[10px] text-slate-400 shrink-0">不透明度</span>
+                                  <input
+                                    type="range" min="0" max="100"
+                                    value={layer.opacity ?? 100}
+                                    onChange={(e) => {
+                                      const val = Number(e.target.value);
+                                      setLayers(prev => prev.map(l => l.id === layer.id ? { ...l, opacity: val } : l));
+                                    }}
+                                    className="w-14 h-1 accent-sky-400"
+                                  />
+                                  <span className="text-[10px] font-mono text-slate-400">{layer.opacity ?? 100}%</span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  onClick={() => moveLayerOrder(layer.id, -1)}
+                                  disabled={index === 0}
+                                  className="p-1 rounded hover:bg-slate-700 disabled:opacity-25"
+                                  title="前面へ移動"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => moveLayerOrder(layer.id, 1)}
+                                  disabled={index === layers.length - 1}
+                                  className="p-1 rounded hover:bg-slate-700 disabled:opacity-25"
+                                  title="背面へ移動"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => deleteLayer(layer.id)}
+                                  className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400"
+                                  title="レイヤー削除 (Delete / Backspace)"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </React.Fragment>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
             </aside>
