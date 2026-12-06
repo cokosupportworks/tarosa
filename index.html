@@ -54,6 +54,7 @@
     .tarosa-theme .bg-slate-900\/95 { background-color: rgba(255, 253, 254, 0.96) !important; }
     .tarosa-theme .bg-slate-900\/90 { background-color: rgba(255, 251, 253, 0.94) !important; }
     .tarosa-theme .bg-slate-900\/80 { background-color: rgba(255, 245, 249, 0.92) !important; }
+    .tarosa-theme .bg-slate-900\/70 { background-color: #FFF7FA !important; }
     .tarosa-theme .bg-slate-800 { background-color: #FFFFFF !important; }
     .tarosa-theme .bg-slate-800\/60 { background-color: #FFF7FA !important; }
     .tarosa-theme .bg-slate-800\/50 { background-color: #FFFFFF !important; box-shadow: 0 2px 8px rgba(236, 72, 153, 0.07); }
@@ -177,7 +178,7 @@
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect, useRef, useCallback } = React;
+    const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
     // ============================================================================
     // 0. スタンドアロン用 SVGアイコンコンポーネント群（外部依存ゼロ・完全オフライン動作）
@@ -326,79 +327,239 @@
       return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
     };
 
-    // ① 四隅サンプリング＋外周シード・フラッドフィル（純粋アルゴリズム自動背景消去）
+    // ① 写真・イラスト両対応 高精度「自動背景消去」エンジン
+    // （CIE Lab知覚均等色空間 ＋ 外周ロバスト背景色クラスタリング ＋ Sobelエッジ壁保護 ＋ 決定論的計算）
     const applyAutoFloodFillErase = (origData, maskData, width, height, tolerance = 38, softness = 15) => {
       const src = origData.data;
       const msk = maskData.data;
-      const visited = new Uint8Array(width * height);
+      const total = width * height;
+      if (total <= 0) return;
 
-      const corners = [
-        0,
-        width - 1,
-        (height - 1) * width,
-        (height - 1) * width + (width - 1)
-      ];
-      const bgSamples = corners.map(idx => [src[idx * 4], src[idx * 4 + 1], src[idx * 4 + 2]]);
+      // 1. 全ピクセルを CIE Lab 色空間へ高速変換（L: 0〜100, a/b: -128〜127）
+      const L = new Float32Array(total);
+      const A = new Float32Array(total);
+      const B = new Float32Array(total);
+      const srgbLut = new Float32Array(256);
+      for (let i = 0; i < 256; i++) {
+        const c = i / 255;
+        srgbLut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      }
+      const fLab = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+      for (let i = 0; i < total; i++) {
+        const p = i * 4;
+        const r = srgbLut[src[p]];
+        const g = srgbLut[src[p + 1]];
+        const b = srgbLut[src[p + 2]];
+        const x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+        const y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750);
+        const z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883;
+        const fx = fLab(x), fy = fLab(y), fz = fLab(z);
+        L[i] = 116 * fy - 16;
+        A[i] = 500 * (fx - fy);
+        B[i] = 200 * (fy - fz);
+      }
 
-      const queue = new Int32Array(width * height);
+      // 2. 外周4辺から均等に約200点サンプリングし、外れ値（隅に写り込んだ靴や被写体端など）を除外した背景色モデルを構築
+      const borderSamples = [];
+      const stepsX = Math.min(width, 50);
+      const stepsY = Math.min(height, 50);
+      for (let k = 0; k < stepsX; k++) {
+        const x = Math.min(width - 1, Math.round((k * (width - 1)) / Math.max(1, stepsX - 1)));
+        const topIdx = x;
+        const botIdx = (height - 1) * width + x;
+        if (src[topIdx * 4 + 3] > 20) borderSamples.push(topIdx);
+        if (src[botIdx * 4 + 3] > 20) borderSamples.push(botIdx);
+      }
+      for (let k = 1; k < stepsY - 1; k++) {
+        const y = Math.min(height - 1, Math.round((k * (height - 1)) / Math.max(1, stepsY - 1)));
+        const leftIdx = y * width;
+        const rightIdx = y * width + (width - 1);
+        if (src[leftIdx * 4 + 3] > 20) borderSamples.push(leftIdx);
+        if (src[rightIdx * 4 + 3] > 20) borderSamples.push(rightIdx);
+      }
+
+      // 貪欲クラスタリングで外周の主流背景色（全体の10%以上を占める色グループ）を抽出
+      const clusters = [];
+      const clusterRadius = 14;
+      for (let i = 0; i < borderSamples.length; i++) {
+        const idx = borderSamples[i];
+        const l = L[idx], a = A[idx], b = B[idx];
+        let matched = null;
+        let bestD = clusterRadius;
+        for (let c = 0; c < clusters.length; c++) {
+          const cl = clusters[c];
+          const d = Math.hypot(l - cl.l, (a - cl.a) * 1.4, (b - cl.b) * 1.4);
+          if (d < bestD) { bestD = d; matched = cl; }
+        }
+        if (matched) {
+          const n = matched.count + 1;
+          matched.l += (l - matched.l) / n;
+          matched.a += (a - matched.a) / n;
+          matched.b += (b - matched.b) / n;
+          matched.count = n;
+        } else {
+          clusters.push({ l, a, b, count: 1 });
+        }
+      }
+      clusters.sort((x, y) => y.count - x.count);
+      const minClusterCount = Math.max(2, Math.floor(borderSamples.length * 0.08));
+      let bgModels = clusters.filter(c => c.count >= minClusterCount).slice(0, 5);
+      if (bgModels.length === 0 && clusters.length > 0) bgModels = [clusters[0]];
+      if (bgModels.length === 0) return;
+
+      // 3. Sobel勾配によるエッジ強度マップ（Lab 3チャンネル合算：明るさが似ていても色味が違う輪郭を鋭く検出）
+      const grad = new Float32Array(total);
+      for (let y = 1; y < height - 1; y++) {
+        const row = y * width;
+        const up = row - width;
+        const dn = row + width;
+        for (let x = 1; x < width - 1; x++) {
+          const c = row + x;
+          const glx = -L[up + x - 1] + L[up + x + 1] - 2 * L[c - 1] + 2 * L[c + 1] - L[dn + x - 1] + L[dn + x + 1];
+          const gly = -L[up + x - 1] - 2 * L[up + x] - L[up + x + 1] + L[dn + x - 1] + 2 * L[dn + x] + L[dn + x + 1];
+          const gax = -A[up + x - 1] + A[up + x + 1] - 2 * A[c - 1] + 2 * A[c + 1] - A[dn + x - 1] + A[dn + x + 1];
+          const gay = -A[up + x - 1] - 2 * A[up + x] - A[up + x + 1] + A[dn + x - 1] + 2 * A[dn + x] + A[dn + x + 1];
+          const gbx = -B[up + x - 1] + B[up + x + 1] - 2 * B[c - 1] + 2 * B[c + 1] - B[dn + x - 1] + B[dn + x + 1];
+          const gby = -B[up + x - 1] - 2 * B[up + x] - B[up + x + 1] + B[dn + x - 1] + 2 * B[dn + x] + B[dn + x + 1];
+          // 1/4スケールでLab勾配の大きさを計算（色味勾配を1.5倍重視）
+          const magL = Math.hypot(glx, gly) * 0.25;
+          const magAB = (Math.hypot(gax, gay) + Math.hypot(gbx, gby)) * 0.35;
+          grad[c] = Math.hypot(magL, magAB);
+        }
+      }
+
+      // 背景モデルとの知覚距離を計算するヘルパー（色味差・明度差の両方を正確に評価し、無彩色被写体も保護）
+      const bgDistanceInfo = (idx) => {
+        const l = L[idx], a = A[idx], b = B[idx];
+        let bestWeighted = 1e9;
+        let bestL = 1e9;
+        let bestAB = 1e9;
+        for (let i = 0; i < bgModels.length; i++) {
+          const m = bgModels[i];
+          const dL = Math.abs(l - m.l);
+          const dAB = Math.hypot(a - m.a, b - m.b);
+          const wDist = Math.hypot(dL * 1.0, dAB * 1.55);
+          if (wDist < bestWeighted) {
+            bestWeighted = wDist;
+            bestL = dL;
+            bestAB = dAB;
+          }
+        }
+        return { wDist: bestWeighted, dL: bestL, dAB: bestAB };
+      };
+
+      // tolerance (5〜100) にリニアに効くCIE Lab準拠の安定した閾値設計
+      const globalThresh = 3 + tolerance * 0.36;
+      const edgeBarrier = 6 + tolerance * 0.20;
+      const localStepLimit = 2.0 + tolerance * 0.08;
+
+      // 4. 外周の背景シードからエッジ保護付き適応フラッドフィル
+      const isBg = new Uint8Array(total);
+      const visited = new Uint8Array(total);
+      const queue = new Int32Array(total);
       let head = 0;
       let tail = 0;
 
+      const trySeed = (idx) => {
+        if (visited[idx]) return;
+        if (src[idx * 4 + 3] <= 20) {
+          visited[idx] = 1;
+          isBg[idx] = 1;
+          queue[tail++] = idx;
+          return;
+        }
+        const info = bgDistanceInfo(idx);
+        if (info.wDist <= globalThresh * 1.05) {
+          visited[idx] = 1;
+          isBg[idx] = 1;
+          queue[tail++] = idx;
+        }
+      };
+
       for (let x = 0; x < width; x++) {
-        const topIdx = x;
-        const botIdx = (height - 1) * width + x;
-        visited[topIdx] = 1; queue[tail++] = topIdx;
-        visited[botIdx] = 1; queue[tail++] = botIdx;
+        trySeed(x);
+        trySeed((height - 1) * width + x);
       }
       for (let y = 1; y < height - 1; y++) {
-        const leftIdx = y * width;
-        const rightIdx = y * width + (width - 1);
-        visited[leftIdx] = 1; queue[tail++] = leftIdx;
-        visited[rightIdx] = 1; queue[tail++] = rightIdx;
+        trySeed(y * width);
+        trySeed(y * width + (width - 1));
       }
 
-      const maxDist = tolerance + softness;
+      const tryExpand = (curr, next) => {
+        if (visited[next]) return;
+        if (src[next * 4 + 3] <= 20) {
+          visited[next] = 1;
+          isBg[next] = 1;
+          queue[tail++] = next;
+          return;
+        }
+        const gVal = grad[next];
+        const info = bgDistanceInfo(next);
+        // 強い輪郭エッジは被写体の境界として保護（背景色に極めて近い場合を除く）
+        if (gVal > edgeBarrier && info.wDist > globalThresh * 0.38) {
+          return;
+        }
+        // 条件A: 背景色モデルに近い
+        let pass = info.wDist <= globalThresh;
+        // 条件B: 緩やかな照明グラデーション／床の柔らかい影への滑らかな追従（暗い被写体へは侵入させない）
+        if (!pass && gVal <= edgeBarrier * 0.45) {
+          const dLocal = Math.hypot((L[next] - L[curr]) * 1.0, (A[next] - A[curr]) * 1.6, (B[next] - B[curr]) * 1.6);
+          if (dLocal <= localStepLimit && info.dAB <= globalThresh * 0.5 && info.dL <= globalThresh * 1.15) {
+            pass = true;
+          }
+        }
+        if (pass) {
+          visited[next] = 1;
+          isBg[next] = 1;
+          queue[tail++] = next;
+        }
+      };
 
       while (head < tail) {
         const curr = queue[head++];
-        const pIdx = curr * 4;
-        const r = src[pIdx], g = src[pIdx + 1], b = src[pIdx + 2];
+        const cx = curr % width;
+        const cy = (curr / width) | 0;
+        if (cx > 0) tryExpand(curr, curr - 1);
+        if (cx < width - 1) tryExpand(curr, curr + 1);
+        if (cy > 0) tryExpand(curr, curr - width);
+        if (cy < height - 1) tryExpand(curr, curr + width);
+      }
 
-        let minDist = 9999;
-        for (let i = 0; i < bgSamples.length; i++) {
-          const d = colorDistanceYUV(r, g, b, bgSamples[i][0], bgSamples[i][1], bgSamples[i][2]);
-          if (d < minDist) minDist = d;
+      // 5. 背景マスク反映＆境界の滑らかなソフトフェザー（softnessに応じて輪郭1〜3pxを滑らかに透過）
+      const featherPx = softness > 0 ? Math.min(4, Math.max(1, Math.round(softness / 8))) : 0;
+      const distToBg = new Int16Array(total);
+      if (featherPx > 0) {
+        distToBg.fill(99);
+        let fHead = 0, fTail = 0;
+        for (let i = 0; i < total; i++) {
+          if (isBg[i]) {
+            distToBg[i] = 0;
+            queue[fTail++] = i;
+          }
         }
+        while (fHead < fTail) {
+          const curr = queue[fHead++];
+          const nd = distToBg[curr] + 1;
+          if (nd > featherPx) continue;
+          const cx = curr % width;
+          const cy = (curr / width) | 0;
+          if (cx > 0 && distToBg[curr - 1] > nd) { distToBg[curr - 1] = nd; queue[fTail++] = curr - 1; }
+          if (cx < width - 1 && distToBg[curr + 1] > nd) { distToBg[curr + 1] = nd; queue[fTail++] = curr + 1; }
+          if (cy > 0 && distToBg[curr - width] > nd) { distToBg[curr - width] = nd; queue[fTail++] = curr - width; }
+          if (cy < height - 1 && distToBg[curr + width] > nd) { distToBg[curr + width] = nd; queue[fTail++] = curr + width; }
+        }
+      }
 
-        if (minDist <= maxDist) {
-          let alphaFactor = 0;
-          if (minDist > tolerance && softness > 0) {
-            alphaFactor = (minDist - tolerance) / softness;
-          }
-          const newAlpha = Math.round(msk[pIdx + 3] * alphaFactor);
-          msk[pIdx + 3] = newAlpha;
-
-          if (minDist <= tolerance + softness * 0.5) {
-            const cx = curr % width;
-            const cy = (curr / width) | 0;
-
-            if (cx > 0) {
-              const n = curr - 1;
-              if (!visited[n]) { visited[n] = 1; queue[tail++] = n; }
-            }
-            if (cx < width - 1) {
-              const n = curr + 1;
-              if (!visited[n]) { visited[n] = 1; queue[tail++] = n; }
-            }
-            if (cy > 0) {
-              const n = curr - width;
-              if (!visited[n]) { visited[n] = 1; queue[tail++] = n; }
-            }
-            if (cy < height - 1) {
-              const n = curr + width;
-              if (!visited[n]) { visited[n] = 1; queue[tail++] = n; }
-            }
-          }
+      for (let i = 0; i < total; i++) {
+        const p = i * 4;
+        if (isBg[i]) {
+          msk[p + 3] = 0;
+        } else if (featherPx > 0 && distToBg[i] <= featherPx) {
+          const info = bgDistanceInfo(i);
+          const ratio = Math.min(1, Math.max(0, (info.wDist - globalThresh * 0.7) / Math.max(6, softness * 0.9)));
+          const distRatio = distToBg[i] / (featherPx + 1);
+          const alphaKeep = Math.min(1, Math.max(distRatio, ratio));
+          msk[p + 3] = Math.round(msk[p + 3] * alphaKeep);
         }
       }
     };
@@ -421,6 +582,86 @@
           msk[i + 3] = Math.min(msk[i + 3], Math.round(255 * factor));
         }
       }
+    };
+
+    // ②-B 連結成分ラベリングによる孤立ゴミ（小さなピクセル塊）の一括消去
+    const applyRemoveSmallIslands = (maskData, width, height, maxAreaPx = 1500, keepLargestOnly = false) => {
+      const msk = maskData.data;
+      const total = width * height;
+      const labels = new Int32Array(total); // 0 = 未訪問/透明, 1..N = 塊ID
+      const queue = new Int32Array(total);
+      const compSizes = [0]; // index = 塊ID
+      let compCount = 0;
+
+      for (let i = 0; i < total; i++) {
+        if (labels[i] !== 0 || msk[i * 4 + 3] <= 15) continue;
+        compCount++;
+        let head = 0, tail = 0;
+        labels[i] = compCount;
+        queue[tail++] = i;
+        while (head < tail) {
+          const curr = queue[head++];
+          const cx = curr % width;
+          const cy = (curr / width) | 0;
+          const y0 = cy > 0 ? cy - 1 : cy;
+          const y1 = cy < height - 1 ? cy + 1 : cy;
+          const x0 = cx > 0 ? cx - 1 : cx;
+          const x1 = cx < width - 1 ? cx + 1 : cx;
+          for (let ny = y0; ny <= y1; ny++) {
+            const row = ny * width;
+            for (let nx = x0; nx <= x1; nx++) {
+              const n = row + nx;
+              if (labels[n] === 0 && msk[n * 4 + 3] > 15) {
+                labels[n] = compCount;
+                queue[tail++] = n;
+              }
+            }
+          }
+        }
+        compSizes.push(tail);
+      }
+
+      if (compCount <= 1) {
+        return { removedCount: 0, removedPixels: 0, totalComponents: compCount, remainingComponents: compCount, largestArea: compSizes[1] || 0 };
+      }
+
+      let largestId = 1;
+      let largestArea = compSizes[1];
+      for (let id = 2; id <= compCount; id++) {
+        if (compSizes[id] > largestArea) {
+          largestArea = compSizes[id];
+          largestId = id;
+        }
+      }
+
+      const removeFlag = new Uint8Array(compCount + 1);
+      let removedCount = 0;
+      let removedPixels = 0;
+      for (let id = 1; id <= compCount; id++) {
+        if (id === largestId) continue; // 最大のメイン被写体は常に保護
+        if (keepLargestOnly || compSizes[id] <= maxAreaPx) {
+          removeFlag[id] = 1;
+          removedCount++;
+          removedPixels += compSizes[id];
+        }
+      }
+
+      if (removedCount > 0) {
+        for (let i = 0; i < total; i++) {
+          const id = labels[i];
+          if (id > 0 && removeFlag[id]) {
+            msk[i * 4 + 3] = 0;
+          }
+        }
+      }
+
+      return {
+        removedCount,
+        removedPixels,
+        totalComponents: compCount,
+        remainingComponents: compCount - removedCount,
+        largestArea
+      };
     };
 
     // ③ モルフォロジー演算（マスク収縮 Choke / 膨張）
@@ -2644,6 +2885,669 @@
       sy: l?.scaleY ?? l?.scale ?? 1
     });
 
+    // =========================================================================
+    // タイトルロゴ一括縁取り（アウトライン）エンジン＆プリセット定義
+    // =========================================================================
+    const createDefaultFolderOutline = () => ({
+      enabled: false,
+      gapFill: 0,
+      joinStyle: 'round', // 'round' | 'sharp'
+      strokes: [
+        { enabled: true, width: 14, fillType: 'solid', color: '#FFFFFF', color2: '#FCE7F3', gradAngle: 180, opacity: 100, dashed: false },
+        { enabled: false, width: 6, fillType: 'solid', color: '#1E1B4B', color2: '#EC4899', gradAngle: 135, opacity: 100, dashed: false },
+        { enabled: false, width: 6, fillType: 'solid', color: '#F59E0B', color2: '#FDE047', gradAngle: 90, opacity: 100, dashed: false }
+      ],
+      shadow: { enabled: true, color: '#0F172A', opacity: 40, blur: 10, offsetX: 0, offsetY: 6 },
+      extrude: { enabled: false, depth: 12, angle: 135, color: '#1E1B4B', color2: '#4338CA' },
+      glow: { enabled: false, color: '#38BDF8', blur: 20, strength: 80 }
+    });
+
+    const FOLDER_OUTLINE_PRESETS = [
+      {
+        id: 'sticker_white',
+        name: '定番白フチ',
+        preview: ['#FFFFFF', '#94A3B8'],
+        config: {
+          enabled: true, gapFill: 6, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 14, fillType: 'solid', color: '#FFFFFF', color2: '#F8FAFC', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: false, width: 5, fillType: 'solid', color: '#1E293B', color2: '#475569', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: false, width: 6, fillType: 'solid', color: '#EC4899', color2: '#F472B6', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#0F172A', opacity: 40, blur: 10, offsetX: 0, offsetY: 6 },
+          extrude: { enabled: false, depth: 10, angle: 135, color: '#1E1B4B', color2: '#312E81' },
+          glow: { enabled: false, color: '#38BDF8', blur: 18, strength: 70 }
+        }
+      },
+      {
+        id: 'anime_triple',
+        name: 'アニメ3重',
+        preview: ['#FFFFFF', '#1E1B4B', '#EC4899'],
+        config: {
+          enabled: true, gapFill: 10, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 10, fillType: 'solid', color: '#FFFFFF', color2: '#FFFFFF', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 5, fillType: 'solid', color: '#1E1B4B', color2: '#312E81', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 7, fillType: 'gradient', color: '#EC4899', color2: '#F97316', gradAngle: 135, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#0F172A', opacity: 45, blur: 12, offsetX: 0, offsetY: 6 },
+          extrude: { enabled: false, depth: 12, angle: 135, color: '#1E1B4B', color2: '#312E81' },
+          glow: { enabled: false, color: '#F472B6', blur: 16, strength: 60 }
+        }
+      },
+      {
+        id: 'pop_3d',
+        name: 'ポップ立体',
+        preview: ['#FFFFFF', '#1E1B4B', '#4338CA'],
+        config: {
+          enabled: true, gapFill: 8, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 12, fillType: 'solid', color: '#FFFFFF', color2: '#FFFFFF', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 5, fillType: 'solid', color: '#1E1B4B', color2: '#1E1B4B', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: false, width: 6, fillType: 'solid', color: '#F59E0B', color2: '#FDE047', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#0F172A', opacity: 35, blur: 8, offsetX: 4, offsetY: 10 },
+          extrude: { enabled: true, depth: 14, angle: 130, color: '#312E81', color2: '#1E1B4B' },
+          glow: { enabled: false, color: '#38BDF8', blur: 16, strength: 70 }
+        }
+      },
+      {
+        id: 'neon_aura',
+        name: 'ネオン発光',
+        preview: ['#FFFFFF', '#06B6D4', '#38BDF8'],
+        config: {
+          enabled: true, gapFill: 4, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 8, fillType: 'solid', color: '#FFFFFF', color2: '#E0F2FE', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 6, fillType: 'gradient', color: '#06B6D4', color2: '#8B5CF6', gradAngle: 135, opacity: 100, dashed: false },
+            { enabled: false, width: 6, fillType: 'solid', color: '#EC4899', color2: '#F472B6', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: false, color: '#0F172A', opacity: 40, blur: 10, offsetX: 0, offsetY: 6 },
+          extrude: { enabled: false, depth: 10, angle: 135, color: '#0E7490', color2: '#1E1B4B' },
+          glow: { enabled: true, color: '#38BDF8', blur: 24, strength: 90 }
+        }
+      },
+      {
+        id: 'gold_luxury',
+        name: 'ゴールド豪華',
+        preview: ['#1C1917', '#F59E0B', '#FEF08A'],
+        config: {
+          enabled: true, gapFill: 8, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 5, fillType: 'solid', color: '#1C1917', color2: '#1C1917', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 11, fillType: 'gradient', color: '#FEF08A', color2: '#B45309', gradAngle: 160, opacity: 100, dashed: false },
+            { enabled: true, width: 4, fillType: 'solid', color: '#451A03', color2: '#78350F', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#000000', opacity: 55, blur: 14, offsetX: 0, offsetY: 6 },
+          extrude: { enabled: false, depth: 10, angle: 135, color: '#78350F', color2: '#451A03' },
+          glow: { enabled: true, color: '#FBBF24', blur: 14, strength: 45 }
+        }
+      },
+      {
+        id: 'pastel_stitch',
+        name: 'パステル縫い目',
+        preview: ['#FFFBEB', '#F472B6'],
+        config: {
+          enabled: true, gapFill: 14, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 16, fillType: 'solid', color: '#FFFDF7', color2: '#FCE7F3', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 6, fillType: 'solid', color: '#F472B6', color2: '#FB7185', gradAngle: 180, opacity: 100, dashed: true },
+            { enabled: false, width: 5, fillType: 'solid', color: '#FBCFE8', color2: '#F9A8D4', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#9D174D', opacity: 28, blur: 12, offsetX: 0, offsetY: 5 },
+          extrude: { enabled: false, depth: 10, angle: 135, color: '#BE185D', color2: '#9D174D' },
+          glow: { enabled: false, color: '#F472B6', blur: 16, strength: 60 }
+        }
+      },
+      {
+        id: 'sharp_impact',
+        name: 'シャープ黒枠',
+        preview: ['#0F172A', '#EF4444'],
+        config: {
+          enabled: true, gapFill: 6, joinStyle: 'sharp',
+          strokes: [
+            { enabled: true, width: 10, fillType: 'solid', color: '#0F172A', color2: '#0F172A', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 6, fillType: 'gradient', color: '#EF4444', color2: '#F97316', gradAngle: 90, opacity: 100, dashed: false },
+            { enabled: false, width: 5, fillType: 'solid', color: '#FFFFFF', color2: '#FFFFFF', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#000000', opacity: 50, blur: 8, offsetX: 4, offsetY: 6 },
+          extrude: { enabled: true, depth: 10, angle: 135, color: '#991B1B', color2: '#450A0A' },
+          glow: { enabled: false, color: '#EF4444', blur: 16, strength: 60 }
+        }
+      },
+      {
+        id: 'stream_thumb',
+        name: '配信サムネ',
+        preview: ['#FFFFFF', '#111827', '#FACC15'],
+        config: {
+          enabled: true, gapFill: 12, joinStyle: 'round',
+          strokes: [
+            { enabled: true, width: 14, fillType: 'solid', color: '#FFFFFF', color2: '#FFFFFF', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 6, fillType: 'solid', color: '#111827', color2: '#111827', gradAngle: 180, opacity: 100, dashed: false },
+            { enabled: true, width: 8, fillType: 'gradient', color: '#FDE047', color2: '#F59E0B', gradAngle: 180, opacity: 100, dashed: false }
+          ],
+          shadow: { enabled: true, color: '#000000', opacity: 50, blur: 12, offsetX: 0, offsetY: 7 },
+          extrude: { enabled: false, depth: 10, angle: 135, color: '#111827', color2: '#000000' },
+          glow: { enabled: false, color: '#FACC15', blur: 18, strength: 70 }
+        }
+      }
+    ];
+
+    // 1次元ユークリッド距離変換（Felzenszwalb-Huttenlocher O(N)）
+    const _edt1d = (f, n, d, v, z) => {
+      let firstValid = -1;
+      for (let i = 0; i < n; i++) {
+        if (f[i] < 1e8) { firstValid = i; break; }
+      }
+      if (firstValid === -1) {
+        for (let i = 0; i < n; i++) d[i] = 1e9;
+        return;
+      }
+      let k = 0;
+      v[0] = firstValid;
+      z[0] = -1e9;
+      z[1] = 1e9;
+      for (let q = firstValid + 1; q < n; q++) {
+        if (f[q] >= 1e8) continue;
+        let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+        while (s <= z[k]) {
+          k--;
+          s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+        }
+        k++;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = 1e9;
+      }
+      k = 0;
+      for (let q = 0; q < n; q++) {
+        while (z[k + 1] < q) k++;
+        const dx = q - v[k];
+        d[q] = dx * dx + f[v[k]];
+      }
+    };
+
+    // 2D距離場（round: 真円ユークリッド距離 / sharp: シャープチェビシェフ混合距離）
+    const computeDistanceField2D = (binaryMask, w, h, sharp = false) => {
+      const size = w * h;
+      const dist = new Float32Array(size);
+      if (sharp) {
+        const INF = 1e6;
+        for (let i = 0; i < size; i++) dist[i] = binaryMask[i] ? 0 : INF;
+        const diag = 1.05;
+        for (let y = 0; y < h; y++) {
+          const row = y * w;
+          for (let x = 0; x < w; x++) {
+            let v = dist[row + x];
+            if (v === 0) continue;
+            if (x > 0 && dist[row + x - 1] + 1 < v) v = dist[row + x - 1] + 1;
+            if (y > 0) {
+              const up = row - w + x;
+              if (dist[up] + 1 < v) v = dist[up] + 1;
+              if (x > 0 && dist[up - 1] + diag < v) v = dist[up - 1] + diag;
+              if (x < w - 1 && dist[up + 1] + diag < v) v = dist[up + 1] + diag;
+            }
+            dist[row + x] = v;
+          }
+        }
+        for (let y = h - 1; y >= 0; y--) {
+          const row = y * w;
+          for (let x = w - 1; x >= 0; x--) {
+            let v = dist[row + x];
+            if (v === 0) continue;
+            if (x < w - 1 && dist[row + x + 1] + 1 < v) v = dist[row + x + 1] + 1;
+            if (y < h - 1) {
+              const dn = row + w + x;
+              if (dist[dn] + 1 < v) v = dist[dn] + 1;
+              if (x > 0 && dist[dn - 1] + diag < v) v = dist[dn - 1] + diag;
+              if (x < w - 1 && dist[dn + 1] + diag < v) v = dist[dn + 1] + diag;
+            }
+            dist[row + x] = v;
+          }
+        }
+        return dist;
+      }
+
+      const maxDim = Math.max(w, h);
+      const f = new Float32Array(maxDim);
+      const d = new Float32Array(maxDim);
+      const v = new Int32Array(maxDim);
+      const z = new Float32Array(maxDim + 1);
+      const tmp = new Float32Array(size);
+
+      for (let x = 0; x < w; x++) {
+        for (let y = 0; y < h; y++) f[y] = binaryMask[y * w + x] ? 0 : 1e9;
+        _edt1d(f, h, d, v, z);
+        for (let y = 0; y < h; y++) tmp[y * w + x] = d[y];
+      }
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        for (let x = 0; x < w; x++) f[x] = tmp[row + x];
+        _edt1d(f, w, d, v, z);
+        for (let x = 0; x < w; x++) dist[row + x] = d[x] < 1e8 ? Math.sqrt(d[x]) : 1e6;
+      }
+      return dist;
+    };
+
+    // 16進カラー補間ヘルパー
+    const lerpHexColor = (hex1, hex2, t) => {
+      const parse = (h) => {
+        const c = (h || '#000000').replace('#', '');
+        const full = c.length === 3 ? c.split('').map(ch => ch + ch).join('') : c.padEnd(6, '0');
+        return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
+      };
+      const [r1, g1, b1] = parse(hex1);
+      const [r2, g2, b2] = parse(hex2);
+      const r = Math.round(r1 + (r2 - r1) * t);
+      const g = Math.round(g1 + (g2 - g1) * t);
+      const b = Math.round(b1 + (b2 - b1) * t);
+      return `rgb(${r},${g},${b})`;
+    };
+
+    // processedCanvas用の一意キャッシュID採番
+    let _canvasCacheUidSeq = 1;
+    const getCanvasCacheUid = (c) => {
+      if (!c) return 0;
+      if (!c._outlineCacheUid) c._outlineCacheUid = _canvasCacheUidSeq++;
+      return c._outlineCacheUid;
+    };
+
+    // フォルダ一括縁取りの描画キャッシュ
+    const _folderOutlineCache = new Map();
+
+    // フォルダ内の全可視メンバーに対する一括縁取りキャンバスを生成（キャッシュ対応）
+    const getFolderOutlineRender = (folder, members, canvasW, canvasH) => {
+      const outline = folder?.outline;
+      if (!outline || !outline.enabled || !members || members.length === 0) return null;
+
+      // キャッシュキー作成
+      const memberSig = members.map(l =>
+        `${l.id}:${Math.round((l.x || 0) * 10)}:${Math.round((l.y || 0) * 10)}:${Math.round((getLayerScale(l).sx) * 1000)}:${Math.round((getLayerScale(l).sy) * 1000)}:${Math.round((l.rotation || 0) * 10)}:${l.opacity ?? 100}:${getCanvasCacheUid(l.processedCanvas)}`
+      ).join('|');
+      const cacheKey = `${canvasW}x${canvasH}|${memberSig}|${JSON.stringify(outline)}`;
+      const cached = _folderOutlineCache.get(folder.id);
+      if (cached && cached.key === cacheKey) return cached;
+
+      // 可視メンバーの合算バウンディングボックスを算出
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const l of members) {
+        const pw = l.processedCanvas.width;
+        const ph = l.processedCanvas.height;
+        const { sx, sy } = getLayerScale(l);
+        const hw = (pw * Math.abs(sx)) / 2;
+        const hh = (ph * Math.abs(sy)) / 2;
+        const rad = ((l.rotation || 0) * Math.PI) / 180;
+        const cos = Math.abs(Math.cos(rad));
+        const sin = Math.abs(Math.sin(rad));
+        const bw = hw * cos + hh * sin;
+        const bh = hw * sin + hh * cos;
+        if (l.x - bw < minX) minX = l.x - bw;
+        if (l.x + bw > maxX) maxX = l.x + bw;
+        if (l.y - bh < minY) minY = l.y - bh;
+        if (l.y + bh > maxY) maxY = l.y + bh;
+      }
+      if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return null;
+
+      const activeStrokes = (outline.strokes || []).filter(s => s && s.enabled && s.width > 0);
+      const totalStrokeW = activeStrokes.reduce((acc, s) => acc + (s.width || 0), 0);
+      const gapFill = Math.max(0, Math.min(120, outline.gapFill || 0));
+      const extrudeDepth = outline.extrude?.enabled ? Math.max(0, outline.extrude.depth || 0) : 0;
+      const shadowPad = outline.shadow?.enabled ? (outline.shadow.blur || 0) * 2 + Math.max(Math.abs(outline.shadow.offsetX || 0), Math.abs(outline.shadow.offsetY || 0)) : 0;
+      const glowPad = outline.glow?.enabled ? (outline.glow.blur || 0) * 2.5 : 0;
+
+      const pad = Math.ceil(totalStrokeW + gapFill + extrudeDepth + Math.max(shadowPad, glowPad) + 20);
+      const ox = Math.floor(minX - pad);
+      const oy = Math.floor(minY - pad);
+      const outW = Math.min(4096, Math.max(16, Math.ceil(maxX - minX + pad * 2)));
+      const outH = Math.min(4096, Math.max(16, Math.ceil(maxY - minY + pad * 2)));
+
+      // 2倍スーパーサンプリング倍率（ジャギーを完全除去しベクター級の滑らかな輪郭を生成）
+      const ss = (outW * outH <= 900000) ? 2 : (outW * outH <= 1800000 ? 1.5 : 1);
+      const hiW = Math.max(16, Math.round(outW * ss));
+      const hiH = Math.max(16, Math.round(outH * ss));
+
+      // 1. メンバーの合成シルエットを高解像度一時キャンバスに描画
+      const silCanvas = document.createElement('canvas');
+      silCanvas.width = hiW;
+      silCanvas.height = hiH;
+      const sCtx = silCanvas.getContext('2d');
+      sCtx.imageSmoothingEnabled = true;
+      sCtx.imageSmoothingQuality = 'high';
+      sCtx.scale(ss, ss);
+      for (let i = members.length - 1; i >= 0; i--) {
+        const l = members[i];
+        sCtx.save();
+        sCtx.globalAlpha = (l.opacity ?? 100) / 100;
+        sCtx.translate(l.x - ox, l.y - oy);
+        sCtx.rotate(((l.rotation || 0) * Math.PI) / 180);
+        const { sx, sy } = getLayerScale(l);
+        sCtx.scale(sx, sy);
+        sCtx.drawImage(l.processedCanvas, -l.processedCanvas.width / 2, -l.processedCanvas.height / 2);
+        sCtx.restore();
+      }
+
+      const imgData = sCtx.getImageData(0, 0, hiW, hiH).data;
+      const size = hiW * hiH;
+      const origMask = new Uint8Array(size);
+      let hasPixel = false;
+      for (let i = 0; i < size; i++) {
+        if (imgData[i * 4 + 3] > 64) {
+          origMask[i] = 1;
+          hasPixel = true;
+        }
+      }
+      if (!hasPixel) return null;
+
+      const isSharp = outline.joinStyle === 'sharp';
+      const isFlat = outline.joinStyle === 'flat';
+      const gapFillHi = gapFill * ss;
+
+      // 2. シルエット整形（flat: 凸包で完全フラット直線包み / その他: すき間埋めクロージング）
+      let baseMask = origMask;
+      if (isFlat) {
+        // 各行の最左・最右ピクセルからAndrew's Monotone Chainで2D凸包を高速算出
+        const pts = [];
+        for (let y = 0; y < hiH; y++) {
+          const row = y * hiW;
+          let lx = -1, rx = -1;
+          for (let x = 0; x < hiW; x++) {
+            if (origMask[row + x]) { lx = x; break; }
+          }
+          if (lx !== -1) {
+            for (let x = hiW - 1; x >= lx; x--) {
+              if (origMask[row + x]) { rx = x; break; }
+            }
+            pts.push([lx, y]);
+            if (rx !== lx) pts.push([rx, y]);
+          }
+        }
+        if (pts.length >= 3) {
+          pts.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+          const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+          const lower = [];
+          for (const p of pts) {
+            while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+            lower.push(p);
+          }
+          const upper = [];
+          for (let i = pts.length - 1; i >= 0; i--) {
+            const p = pts[i];
+            while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+            upper.push(p);
+          }
+          lower.pop();
+          upper.pop();
+          const hull = lower.concat(upper);
+          if (hull.length >= 3) {
+            const hullCanvas = document.createElement('canvas');
+            hullCanvas.width = hiW;
+            hullCanvas.height = hiH;
+            const hCtx = hullCanvas.getContext('2d');
+            hCtx.fillStyle = '#FFFFFF';
+            hCtx.beginPath();
+            hCtx.moveTo(hull[0][0] + 0.5, hull[0][1] + 0.5);
+            for (let i = 1; i < hull.length; i++) hCtx.lineTo(hull[i][0] + 0.5, hull[i][1] + 0.5);
+            hCtx.closePath();
+            hCtx.fill();
+            const hData = hCtx.getImageData(0, 0, hiW, hiH).data;
+            baseMask = new Uint8Array(size);
+            for (let i = 0; i < size; i++) {
+              baseMask[i] = (origMask[i] || hData[i * 4 + 3] > 127) ? 1 : 0;
+            }
+          }
+        }
+      } else if (gapFillHi > 0) {
+        const d1 = computeDistanceField2D(origMask, hiW, hiH, false);
+        const outsideAfterDilate = new Uint8Array(size);
+        for (let i = 0; i < size; i++) {
+          outsideAfterDilate[i] = d1[i] <= gapFillHi ? 0 : 1;
+        }
+        const d2 = computeDistanceField2D(outsideAfterDilate, hiW, hiH, false);
+        baseMask = new Uint8Array(size);
+        for (let i = 0; i < size; i++) {
+          baseMask[i] = (origMask[i] || d2[i] >= gapFillHi) ? 1 : 0;
+        }
+      }
+
+      // 3. 最終距離場を計算し、3×3ガウシアン平滑化で階段ジャギーを完全除去
+      const rawDist = computeDistanceField2D(baseMask, hiW, hiH, isSharp);
+      const dist = new Float32Array(rawDist);
+      if (!isSharp) {
+        for (let y = 1; y < hiH - 1; y++) {
+          const row = y * hiW;
+          const up = row - hiW;
+          const dn = row + hiW;
+          for (let x = 1; x < hiW - 1; x++) {
+            const c = row + x;
+            dist[c] = (
+              rawDist[up + x - 1] + 2 * rawDist[up + x] + rawDist[up + x + 1] +
+              2 * rawDist[c - 1] + 4 * rawDist[c] + 2 * rawDist[c + 1] +
+              rawDist[dn + x - 1] + 2 * rawDist[dn + x] + rawDist[dn + x + 1]
+            ) * 0.0625;
+          }
+        }
+      }
+
+      // ストロークごとの累積半径を計算（高解像度座標）
+      const strokeBands = [];
+      let accumR = 0;
+      for (const st of activeStrokes) {
+        const innerR = accumR;
+        accumR += st.width * ss;
+        strokeBands.push({ stroke: st, innerR, outerR: accumR });
+      }
+      const maxOuterR = accumR;
+      const aaWidth = Math.max(1.2, 0.9 * ss);
+
+      // マスクキャンバス生成ヘルパー（スムーズステップによる滑らかなアンチエイリアス）
+      const makeMaskCanvas = (outerR, innerR = -1, dashed = false, strokeW = 8) => {
+        const mc = document.createElement('canvas');
+        mc.width = hiW;
+        mc.height = hiH;
+        const mCtx = mc.getContext('2d');
+        const mImg = mCtx.createImageData(hiW, hiH);
+        const md = mImg.data;
+        const dashPeriod = Math.max(10, Math.round(strokeW * ss * 2.4));
+        const dashOn = Math.round(dashPeriod * 0.56);
+        const halfAA = aaWidth * 0.5;
+        for (let y = 0; y < hiH; y++) {
+          const row = y * hiW;
+          for (let x = 0; x < hiW; x++) {
+            const idx = row + x;
+            const dv = dist[idx];
+            if (dv > outerR + halfAA + 0.5) continue;
+            let t = Math.max(0, Math.min(1, (outerR + halfAA - dv) / aaWidth));
+            let a = t * t * (3 - 2 * t);
+            if (dashed && innerR >= 0 && dv > innerR - halfAA) {
+              const gx = (x < hiW - 1 ? dist[idx + 1] : dv) - (x > 0 ? dist[idx - 1] : dv);
+              const gy = (y < hiH - 1 ? dist[idx + hiW] : dv) - (y > 0 ? dist[idx - hiW] : dv);
+              const coord = Math.abs(gx) > Math.abs(gy) ? y : x;
+              const phase = ((coord % dashPeriod) + dashPeriod) % dashPeriod;
+              if (phase >= dashOn) {
+                const ti = Math.max(0, Math.min(1, (innerR + halfAA - dv) / aaWidth));
+                a = Math.min(a, ti * ti * (3 - 2 * ti));
+              }
+            }
+            if (a > 0) {
+              const p = idx * 4;
+              md[p] = 255;
+              md[p + 1] = 255;
+              md[p + 2] = 255;
+              md[p + 3] = Math.round(a * 255);
+            }
+          }
+        }
+        mCtx.putImageData(mImg, 0, 0);
+        return mc;
+      };
+
+      // マスクに単色 or グラデーションを流し込むヘルパー（高解像度）
+      const fillMaskCanvas = (maskCanvas, stroke) => {
+        const fc = document.createElement('canvas');
+        fc.width = hiW;
+        fc.height = hiH;
+        const fCtx = fc.getContext('2d');
+        fCtx.drawImage(maskCanvas, 0, 0);
+        fCtx.globalCompositeOperation = 'source-in';
+        if (stroke.fillType === 'gradient') {
+          const rad = (((stroke.gradAngle ?? 180) - 90) * Math.PI) / 180;
+          const cx = hiW / 2;
+          const cy = hiH / 2;
+          const len = Math.max(hiW, hiH) * 0.5;
+          const g = fCtx.createLinearGradient(
+            cx - Math.cos(rad) * len, cy - Math.sin(rad) * len,
+            cx + Math.cos(rad) * len, cy + Math.sin(rad) * len
+          );
+          g.addColorStop(0, stroke.color || '#FFFFFF');
+          g.addColorStop(1, stroke.color2 || '#EC4899');
+          fCtx.fillStyle = g;
+        } else {
+          fCtx.fillStyle = stroke.color || '#FFFFFF';
+        }
+        fCtx.fillRect(0, 0, hiW, hiH);
+        return fc;
+      };
+
+      // 高解像度合成キャンバス（最後に1倍へ高品質縮小して超滑らか出力）
+      const hiOutCanvas = document.createElement('canvas');
+      hiOutCanvas.width = hiW;
+      hiOutCanvas.height = hiH;
+      const oCtx = hiOutCanvas.getContext('2d');
+
+      // 最外シルエットマスク（影・発光・3D押し出し用）
+      const outerMask = makeMaskCanvas(maxOuterR, -1, false, 8);
+
+      // A. 外側発光（Glow）
+      if (outline.glow?.enabled && (outline.glow.blur || 0) > 0) {
+        const gAlpha = Math.max(0, Math.min(1, (outline.glow.strength ?? 80) / 100));
+        const glowColorMask = fillMaskCanvas(outerMask, { fillType: 'solid', color: outline.glow.color || '#38BDF8' });
+        oCtx.save();
+        oCtx.globalAlpha = gAlpha;
+        oCtx.shadowColor = outline.glow.color || '#38BDF8';
+        oCtx.shadowBlur = (outline.glow.blur || 20) * ss;
+        oCtx.shadowOffsetX = 0;
+        oCtx.shadowOffsetY = 0;
+        oCtx.drawImage(glowColorMask, 0, 0);
+        oCtx.drawImage(glowColorMask, 0, 0);
+        oCtx.restore();
+      }
+
+      // B. 落ち影（Drop Shadow）
+      if (outline.shadow?.enabled) {
+        const sAlpha = Math.max(0, Math.min(1, (outline.shadow.opacity ?? 40) / 100));
+        const shadowMask = fillMaskCanvas(outerMask, { fillType: 'solid', color: outline.shadow.color || '#0F172A' });
+        oCtx.save();
+        oCtx.globalAlpha = sAlpha;
+        oCtx.shadowColor = outline.shadow.color || '#0F172A';
+        oCtx.shadowBlur = (outline.shadow.blur || 0) * ss;
+        oCtx.shadowOffsetX = (outline.shadow.offsetX || 0) * ss;
+        oCtx.shadowOffsetY = (outline.shadow.offsetY || 0) * ss;
+        let exOffX = 0, exOffY = 0;
+        if (outline.extrude?.enabled && extrudeDepth > 0) {
+          const eRad = (((outline.extrude.angle ?? 135) - 90) * Math.PI) / 180;
+          exOffX = Math.cos(eRad) * extrudeDepth * ss;
+          exOffY = Math.sin(eRad) * extrudeDepth * ss;
+        }
+        oCtx.drawImage(shadowMask, exOffX, exOffY);
+        oCtx.restore();
+      }
+
+      // C. 3D立体押し出し（Extrude）
+      if (outline.extrude?.enabled && extrudeDepth > 0) {
+        const eRad = (((outline.extrude.angle ?? 135) - 90) * Math.PI) / 180;
+        const dx = Math.cos(eRad) * ss;
+        const dy = Math.sin(eRad) * ss;
+        const steps = Math.max(1, Math.round(extrudeDepth));
+        const c1 = outline.extrude.color || '#312E81';
+        const c2 = outline.extrude.color2 || c1;
+        const tmpEx = document.createElement('canvas');
+        tmpEx.width = hiW;
+        tmpEx.height = hiH;
+        const eCtx = tmpEx.getContext('2d');
+        for (let step = steps; step >= 1; step--) {
+          const t = steps > 1 ? (step - 1) / (steps - 1) : 0;
+          eCtx.clearRect(0, 0, hiW, hiH);
+          eCtx.globalCompositeOperation = 'source-over';
+          eCtx.drawImage(outerMask, 0, 0);
+          eCtx.globalCompositeOperation = 'source-in';
+          eCtx.fillStyle = lerpHexColor(c1, c2, t);
+          eCtx.fillRect(0, 0, hiW, hiH);
+          oCtx.drawImage(tmpEx, dx * step, dy * step);
+        }
+      }
+
+      // D. 多重フチを外側（末尾）から内側（先頭）へ重ねて描画
+      for (let idx = strokeBands.length - 1; idx >= 0; idx--) {
+        const { stroke, innerR, outerR } = strokeBands[idx];
+        const maskC = (idx === strokeBands.length - 1 && !stroke.dashed)
+          ? outerMask
+          : makeMaskCanvas(outerR, innerR, !!stroke.dashed, stroke.width);
+        const colored = fillMaskCanvas(maskC, stroke);
+        oCtx.save();
+        oCtx.globalAlpha = Math.max(0, Math.min(1, (stroke.opacity ?? 100) / 100));
+        oCtx.drawImage(colored, 0, 0);
+        oCtx.restore();
+      }
+
+      // 2倍スーパーサンプリング結果を高品質バイキュービック縮小で1倍キャンバスへ出力
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = outW;
+      outCanvas.height = outH;
+      const finalCtx = outCanvas.getContext('2d');
+      finalCtx.imageSmoothingEnabled = true;
+      finalCtx.imageSmoothingQuality = 'high';
+      finalCtx.drawImage(hiOutCanvas, 0, 0, hiW, hiH, 0, 0, outW, outH);
+
+      // キャッシュサイズ上限管理（最大32フォルダ分）
+      if (_folderOutlineCache.size > 32) {
+        const oldestKey = _folderOutlineCache.keys().next().value;
+        _folderOutlineCache.delete(oldestKey);
+      }
+      const result = { key: cacheKey, canvas: outCanvas, ox, oy };
+      _folderOutlineCache.set(folder.id, result);
+      return result;
+    };
+
+    // レイヤー群をフォルダ一括縁取り付きで描画する共通ヘルパー（プレビュー・PNG書き出し・結合で共有）
+    const drawLayersWithFolderOutlines = (ctx, allLayers, folders, canvasW, canvasH, filterFn = null) => {
+      const folderMap = new Map();
+      (folders || []).forEach(f => {
+        if (f && f.outline?.enabled) folderMap.set(f.id, f);
+      });
+      const drawnOutlineFolders = new Set();
+
+      for (let i = allLayers.length - 1; i >= 0; i--) {
+        const layer = allLayers[i];
+        if (!layer.visible || !layer.processedCanvas) continue;
+        if (filterFn && !filterFn(layer)) continue;
+
+        // フォルダ一括縁取りが有効なら、最背面メンバーの直前に1回だけ縁取りを描画
+        if (layer.folderId && folderMap.has(layer.folderId) && !drawnOutlineFolders.has(layer.folderId)) {
+          drawnOutlineFolders.add(layer.folderId);
+          const folder = folderMap.get(layer.folderId);
+          const members = allLayers.filter(l => l.folderId === folder.id && l.visible && l.processedCanvas && (!filterFn || filterFn(l)));
+          const rendered = getFolderOutlineRender(folder, members, canvasW, canvasH);
+          if (rendered && rendered.canvas) {
+            ctx.save();
+            ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.drawImage(rendered.canvas, rendered.ox, rendered.oy);
+            ctx.restore();
+          }
+        }
+
+        ctx.save();
+        ctx.globalAlpha = (layer.opacity ?? 100) / 100;
+        ctx.globalCompositeOperation = layer.blendMode || 'source-over';
+        ctx.translate(layer.x, layer.y);
+        ctx.rotate(((layer.rotation || 0) * Math.PI) / 180);
+        const { sx, sy } = getLayerScale(layer);
+        ctx.scale(sx, sy);
+        ctx.drawImage(layer.processedCanvas, -layer.processedCanvas.width / 2, -layer.processedCanvas.height / 2);
+        ctx.restore();
+      }
+    };
+
     // レイヤー配列のディープスナップショットを作成するヘルパー関数（Undo/Redo用）
     const cloneLayersSnapshot = (layersList) => {
       return layersList.map(l => {
@@ -2680,6 +3584,7 @@
       const [layerFolders, setLayerFolders] = useState([]); // [{ id, name, collapsed }]
       const [dragLayerKey, setDragLayerKey] = useState(null); // layerId または 'folder:<folderId>'
       const [dragOverLayerId, setDragOverLayerId] = useState(null);
+      const [sliderDraggingLayerId, setSliderDraggingLayerId] = useState(null);
       const touchDragRef = useRef({ active: false, sourceKey: null });
       const groupSliderRef = useRef(null);
       const lastEditedAxisRef = useRef('x'); // 'x' | 'y'（比率戻すで直前に調整した側を基準にする）
@@ -2732,6 +3637,7 @@
 
       const [floodTolerance, setFloodTolerance] = useState(38);
       const [floodSoftness, setFloodSoftness] = useState(16);
+      const [islandMaxArea, setIslandMaxArea] = useState(1500);
       const [pickedColor, setPickedColor] = useState('#10B981');
       const [chromaTolerance, setChromaTolerance] = useState(40);
       const [chromaSoftness, setChromaSoftness] = useState(20);
@@ -3013,13 +3919,14 @@
         if (!targetLayers) return;
         const snapshot = {
           layers: cloneLayersSnapshot(targetLayers),
+          layerFolders: JSON.parse(JSON.stringify(layerFolders)),
           activeLayerId,
           selectedLayerIds: [...selectedLayerIds],
           canvasSize: { ...canvasSize }
         };
         setHistoryStack(prev => [...prev.slice(-19), snapshot]);
         setRedoStack([]);
-      }, [layers, activeLayerId, selectedLayerIds, canvasSize]);
+      }, [layers, layerFolders, activeLayerId, selectedLayerIds, canvasSize]);
 
       // 旧名称との互換用ラッパー
       const pushMaskHistory = useCallback(() => {
@@ -3034,6 +3941,7 @@
         const last = historyStack[historyStack.length - 1];
         const currentSnapshot = {
           layers: cloneLayersSnapshot(layers),
+          layerFolders: JSON.parse(JSON.stringify(layerFolders)),
           activeLayerId,
           selectedLayerIds: [...selectedLayerIds],
           canvasSize: { ...canvasSize }
@@ -3041,12 +3949,13 @@
 
         setRedoStack(rPrev => [...rPrev, currentSnapshot]);
         setHistoryStack(prev => prev.slice(0, -1));
-        setLayers(last.layers);
+        setLayers(cloneLayersSnapshot(last.layers));
+        if (Array.isArray(last.layerFolders)) setLayerFolders(JSON.parse(JSON.stringify(last.layerFolders)));
         setActiveLayerId(last.activeLayerId);
-        setSelectedLayerIds(last.selectedLayerIds);
-        if (last.canvasSize) setCanvasSize(last.canvasSize);
+        setSelectedLayerIds([...last.selectedLayerIds]);
+        if (last.canvasSize) setCanvasSize({ ...last.canvasSize });
         showToast('操作を1つ元に戻しました (Undo: Ctrl+Z)');
-      }, [historyStack, layers, activeLayerId, selectedLayerIds, canvasSize, showToast]);
+      }, [historyStack, layers, layerFolders, activeLayerId, selectedLayerIds, canvasSize, showToast]);
 
       const handleRedo = useCallback(() => {
         if (redoStack.length === 0) {
@@ -3056,6 +3965,7 @@
         const next = redoStack[redoStack.length - 1];
         const currentSnapshot = {
           layers: cloneLayersSnapshot(layers),
+          layerFolders: JSON.parse(JSON.stringify(layerFolders)),
           activeLayerId,
           selectedLayerIds: [...selectedLayerIds],
           canvasSize: { ...canvasSize }
@@ -3063,12 +3973,13 @@
 
         setHistoryStack(hPrev => [...hPrev, currentSnapshot]);
         setRedoStack(prev => prev.slice(0, -1));
-        setLayers(next.layers);
+        setLayers(cloneLayersSnapshot(next.layers));
+        if (Array.isArray(next.layerFolders)) setLayerFolders(JSON.parse(JSON.stringify(next.layerFolders)));
         setActiveLayerId(next.activeLayerId);
-        setSelectedLayerIds(next.selectedLayerIds);
-        if (next.canvasSize) setCanvasSize(next.canvasSize);
+        setSelectedLayerIds([...next.selectedLayerIds]);
+        if (next.canvasSize) setCanvasSize({ ...next.canvasSize });
         showToast('操作をやり直しました (Redo: Ctrl+Y)');
-      }, [redoStack, layers, activeLayerId, selectedLayerIds, canvasSize, showToast]);
+      }, [redoStack, layers, layerFolders, activeLayerId, selectedLayerIds, canvasSize, showToast]);
 
       // 端末内にインストールされているフォント一覧を取得 (Local Font Access API)
       const handleLoadSystemLocalFonts = async () => {
@@ -3426,20 +4337,15 @@
         mergeCanvas.height = canvasSize.height;
         const ctx = mergeCanvas.getContext('2d');
 
-        // 下にあるレイヤーから順番に描画
-        for (let i = layers.length - 1; i >= 0; i--) {
-          const layer = layers[i];
-          if (!selectedLayerIds.includes(layer.id) || !layer.visible || !layer.processedCanvas) continue;
-          ctx.save();
-          ctx.globalAlpha = (layer.opacity ?? 100) / 100;
-          ctx.globalCompositeOperation = layer.blendMode || 'source-over';
-          ctx.translate(layer.x, layer.y);
-          ctx.rotate(((layer.rotation || 0) * Math.PI) / 180);
-          const { sx, sy } = getLayerScale(layer);
-          ctx.scale(sx, sy);
-          ctx.drawImage(layer.processedCanvas, -layer.processedCanvas.width / 2, -layer.processedCanvas.height / 2);
-          ctx.restore();
-        }
+        // 下にあるレイヤーから順番に描画（フォルダ一括縁取りも込みで結合）
+        drawLayersWithFolderOutlines(
+          ctx,
+          layers,
+          layerFolders,
+          canvasSize.width,
+          canvasSize.height,
+          (l) => selectedLayerIds.includes(l.id)
+        );
 
         const fullData = ctx.getImageData(0, 0, canvasSize.width, canvasSize.height);
         const fd = fullData.data;
@@ -3853,20 +4759,7 @@
           ctx.fillRect(0, 0, width, height);
         }
 
-        for (let i = layers.length - 1; i >= 0; i--) {
-          const layer = layers[i];
-          if (!layer.visible || !layer.processedCanvas) continue;
-
-          ctx.save();
-          ctx.globalAlpha = (layer.opacity ?? 100) / 100;
-          ctx.globalCompositeOperation = layer.blendMode || 'source-over';
-          ctx.translate(layer.x, layer.y);
-          ctx.rotate(((layer.rotation || 0) * Math.PI) / 180);
-          const { sx, sy } = getLayerScale(layer);
-          ctx.scale(sx, sy);
-          ctx.drawImage(layer.processedCanvas, -layer.processedCanvas.width / 2, -layer.processedCanvas.height / 2);
-          ctx.restore();
-        }
+        drawLayersWithFolderOutlines(ctx, layers, layerFolders, width, height);
 
         // グリッド線の描画（5マスごとに濃いメジャー線）
         if (showGrid && gridSize >= 5) {
@@ -4016,7 +4909,7 @@
           }
           ctx.restore();
         }
-      }, [layers, activeLayer, activeLayerId, selectedLayerIds, canvasSize, bgPreviewMode, activeTool, brushSize, brushHardness, snapGuides, cropRect, selectedSpikeIndex, showGrid, gridSize]);
+      }, [layers, layerFolders, activeLayer, activeLayerId, selectedLayerIds, canvasSize, bgPreviewMode, activeTool, brushSize, brushHardness, snapGuides, cropRect, selectedSpikeIndex, showGrid, gridSize]);
 
       useEffect(() => {
         renderMainViewport();
@@ -4026,7 +4919,9 @@
         if (!activeLayer || activeLayer.type !== 'image') return;
         pushMaskHistory(activeLayer);
 
-        const mskCtx = activeLayer.maskCanvas.getContext('2d');
+        // 毎回元画像の初期マスクから新規キャンバスを生成して決定論的に計算（Undo後や連続試行でのブレ・汚染を完全防止）
+        const freshMask = createMaskCanvasFromImageData(activeLayer.originalImageData, activeLayer.width, activeLayer.height);
+        const mskCtx = freshMask.getContext('2d');
         const mskData = mskCtx.getImageData(0, 0, activeLayer.width, activeLayer.height);
 
         applyAutoFloodFillErase(
@@ -4039,11 +4934,47 @@
         );
 
         mskCtx.putImageData(mskData, 0, 0);
+        const updatedLayer = { ...activeLayer, maskCanvas: freshMask };
         const bgAvg = getBackgroundAverageColor(activeLayer.id, layers);
-        const newProcessed = processImageLayerPipeline(activeLayer, bgAvg);
+        updatedLayer.processedCanvas = processImageLayerPipeline(updatedLayer, bgAvg);
 
-        setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, processedCanvas: newProcessed } : l));
-        showToast('四隅サンプリング＋外周Flood Fillで背景を一発透過しました！');
+        setLayers(prev => prev.map(l => l.id === activeLayer.id ? updatedLayer : l));
+        showToast('高精度エッジ保護＋外周解析で背景を一発透過しました！');
+      };
+
+      const handleRemoveSmallIslands = (keepLargestOnly = false) => {
+        if (!activeLayer || activeLayer.type !== 'image') return;
+
+        const clonedMask = document.createElement('canvas');
+        clonedMask.width = activeLayer.width;
+        clonedMask.height = activeLayer.height;
+        const mskCtx = clonedMask.getContext('2d');
+        mskCtx.drawImage(activeLayer.maskCanvas, 0, 0);
+        const mskData = mskCtx.getImageData(0, 0, activeLayer.width, activeLayer.height);
+
+        const safeArea = Math.max(1, Number(islandMaxArea) || 1);
+        const res = applyRemoveSmallIslands(mskData, activeLayer.width, activeLayer.height, safeArea, keepLargestOnly);
+        if (res.removedCount === 0) {
+          showToast(
+            keepLargestOnly
+              ? 'すでに1つの塊のみのため、消去するゴミはありません'
+              : `${safeArea.toLocaleString()} px² 以下の孤立ゴミは見つかりませんでした（現在の塊数：${res.totalComponents}個）`
+          );
+          return;
+        }
+
+        pushMaskHistory(activeLayer);
+        mskCtx.putImageData(mskData, 0, 0);
+        const updatedLayer = { ...activeLayer, maskCanvas: clonedMask };
+        const bgAvg = getBackgroundAverageColor(activeLayer.id, layers);
+        updatedLayer.processedCanvas = processImageLayerPipeline(updatedLayer, bgAvg);
+
+        setLayers(prev => prev.map(l => l.id === activeLayer.id ? updatedLayer : l));
+        showToast(
+          keepLargestOnly
+            ? `最大の塊のみ残し、${res.removedCount}個の孤立ゴミ（計${res.removedPixels.toLocaleString()}px）を消去しました！`
+            : `${safeArea.toLocaleString()} px² 以下の孤立ゴミ ${res.removedCount}個（計${res.removedPixels.toLocaleString()}px）を消去しました！（残り${res.remainingComponents}個）`
+        );
       };
 
       const handleApplyChromaKey = (customRgb = null) => {
@@ -4051,7 +4982,11 @@
         pushMaskHistory(activeLayer);
 
         const targetRgb = customRgb || hexToRgb(pickedColor);
-        const mskCtx = activeLayer.maskCanvas.getContext('2d');
+        const clonedMask = document.createElement('canvas');
+        clonedMask.width = activeLayer.width;
+        clonedMask.height = activeLayer.height;
+        const mskCtx = clonedMask.getContext('2d');
+        mskCtx.drawImage(activeLayer.maskCanvas, 0, 0);
         const mskData = mskCtx.getImageData(0, 0, activeLayer.width, activeLayer.height);
 
         applyChromaKeyErase(
@@ -4063,10 +4998,11 @@
         );
 
         mskCtx.putImageData(mskData, 0, 0);
+        const updatedLayer = { ...activeLayer, maskCanvas: clonedMask };
         const bgAvg = getBackgroundAverageColor(activeLayer.id, layers);
-        const newProcessed = processImageLayerPipeline(activeLayer, bgAvg);
+        updatedLayer.processedCanvas = processImageLayerPipeline(updatedLayer, bgAvg);
 
-        setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, processedCanvas: newProcessed } : l));
+        setLayers(prev => prev.map(l => l.id === activeLayer.id ? updatedLayer : l));
         showToast('指定した色域をYUV色空間距離で滑らかに透明化しました！');
       };
 
@@ -4075,13 +5011,10 @@
         pushMaskHistory(activeLayer);
 
         const restoredMask = createMaskCanvasFromImageData(activeLayer.originalImageData, activeLayer.width, activeLayer.height);
-        const mskCtx = activeLayer.maskCanvas.getContext('2d');
-        mskCtx.clearRect(0, 0, activeLayer.width, activeLayer.height);
-        mskCtx.drawImage(restoredMask, 0, 0);
-
+        const updatedLayer = { ...activeLayer, maskCanvas: restoredMask };
         const bgAvg = getBackgroundAverageColor(activeLayer.id, layers);
-        const newProcessed = processImageLayerPipeline(activeLayer, bgAvg);
-        setLayers(prev => prev.map(l => l.id === activeLayer.id ? { ...l, processedCanvas: newProcessed } : l));
+        updatedLayer.processedCanvas = processImageLayerPipeline(updatedLayer, bgAvg);
+        setLayers(prev => prev.map(l => l.id === activeLayer.id ? updatedLayer : l));
         showToast('透過マスクをリセットし、元画像を復元しました');
       };
 
@@ -5773,19 +6706,7 @@
         outCanvas.height = canvasSize.height;
         const ctx = outCanvas.getContext('2d');
 
-        for (let i = layers.length - 1; i >= 0; i--) {
-          const layer = layers[i];
-          if (!layer.visible || !layer.processedCanvas) continue;
-          ctx.save();
-          ctx.globalAlpha = (layer.opacity ?? 100) / 100;
-          ctx.globalCompositeOperation = layer.blendMode || 'source-over';
-          ctx.translate(layer.x, layer.y);
-          ctx.rotate(((layer.rotation || 0) * Math.PI) / 180);
-          const { sx, sy } = getLayerScale(layer);
-          ctx.scale(sx, sy);
-          ctx.drawImage(layer.processedCanvas, -layer.processedCanvas.width / 2, -layer.processedCanvas.height / 2);
-          ctx.restore();
-        }
+        drawLayersWithFolderOutlines(ctx, layers, layerFolders, canvasSize.width, canvasSize.height);
 
         const link = document.createElement('a');
         link.download = `tarosa_logo_${Date.now()}.png`;
@@ -6108,6 +7029,60 @@
         setLayerFolders(prev => prev.filter(f => f.id !== folderId));
         showToast('フォルダと中のレイヤーを削除しました');
       };
+
+      // 現在選択中のレイヤー群が属する単一フォルダを取得（未フォルダや複数フォルダ跨ぎの場合はnull）
+      const targetOutlineFolder = useMemo(() => {
+        const selIds = selectedLayerIds.length > 0 ? selectedLayerIds : (activeLayerId ? [activeLayerId] : []);
+        if (selIds.length === 0) return null;
+        const selLayers = layers.filter(l => selIds.includes(l.id));
+        if (selLayers.length === 0) return null;
+        const firstFolderId = selLayers[0].folderId;
+        if (!firstFolderId) return null;
+        const allSameFolder = selLayers.every(l => l.folderId === firstFolderId);
+        if (!allSameFolder) return null;
+        return layerFolders.find(f => f.id === firstFolderId) || null;
+      }, [layers, layerFolders, selectedLayerIds, activeLayerId]);
+
+      // 一括縁取りのON/OFF・パラメータ更新・プリセット適用（未フォルダの場合は自動でフォルダ化）
+      const applyOutlineToSelection = useCallback((buildNextOutline, toastMsg = null, recordHistory = false) => {
+        const selIds = selectedLayerIds.length > 0 ? selectedLayerIds : (activeLayerId ? [activeLayerId] : []);
+        if (selIds.length === 0) {
+          showToast('縁取りをかけるレイヤーを選択してください');
+          return;
+        }
+        if (recordHistory) pushHistoryState();
+
+        // 既に同じフォルダに属している場合はそのフォルダを更新
+        if (targetOutlineFolder) {
+          setLayerFolders(prev => prev.map(f => {
+            if (f.id !== targetOutlineFolder.id) return f;
+            const current = f.outline ? JSON.parse(JSON.stringify(f.outline)) : createDefaultFolderOutline();
+            const nextOutline = buildNextOutline(current);
+            return { ...f, outline: nextOutline };
+          }));
+          if (toastMsg) showToast(toastMsg);
+          return;
+        }
+
+        // 未フォルダの場合は自動で新規フォルダを作成し、縁取りを適用
+        const newFolderId = 'folder-' + Date.now();
+        const newFolderName = `ロゴ枠 ${layerFolders.length + 1}`;
+        const selSet = new Set(selIds);
+        const nextOutline = buildNextOutline(createDefaultFolderOutline());
+
+        setLayers(prev => {
+          const topIdx = prev.findIndex(l => selSet.has(l.id));
+          if (topIdx === -1) return prev;
+          const grouped = prev.filter(l => selSet.has(l.id)).map(l => ({ ...l, folderId: newFolderId }));
+          const others = prev.filter(l => !selSet.has(l.id));
+          const insertPos = prev.slice(0, topIdx).filter(l => !selSet.has(l.id)).length;
+          others.splice(insertPos, 0, ...grouped);
+          return others;
+        });
+        setLayerFolders(prev => [...prev, { id: newFolderId, name: newFolderName, collapsed: false, outline: nextOutline }]);
+        setSelectedLayerIds(selIds);
+        if (toastMsg) showToast(toastMsg);
+      }, [selectedLayerIds, activeLayerId, targetOutlineFolder, layerFolders.length, pushHistoryState, showToast]);
 
       const deleteLayer = (id) => {
         pushHistoryState();
@@ -7320,12 +8295,12 @@
                 {/* タブヘッダー */}
                 <div className="grid grid-cols-6 border-b border-slate-800 bg-slate-950/60 text-[10px] font-medium">
                   {[
-                    { id: 'cutout', label: '①消去', icon: Wand2 },
-                    { id: 'edge', label: '②境界', icon: Sparkles },
-                    { id: 'adjust', label: '③色調', icon: Sliders },
-                    { id: 'text', label: '④文字', icon: Type },
-                    { id: 'shape', label: '⑤図形', icon: ShapesIcon },
-                    { id: 'warp', label: '⑥変形', icon: WavesIcon }
+                    { id: 'cutout', label: '消去', icon: Wand2 },
+                    { id: 'adjust', label: '画像調整', icon: Sliders },
+                    { id: 'text', label: '文字', icon: Type },
+                    { id: 'shape', label: '図形', icon: ShapesIcon },
+                    { id: 'warp', label: '変形', icon: WavesIcon },
+                    { id: 'outline', label: '縁取り', icon: Sparkles }
                   ].map(tab => {
                     const Icon = tab.icon;
                     const active = rightTab === tab.id;
@@ -7412,6 +8387,64 @@
                               <Wand2 className="w-4 h-4" />
                               <span>ワンクリックで外周背景を自動消去</span>
                             </button>
+                          </div>
+
+                          {/* 孤立ゴミ（小さなピクセル塊）の一括消去 */}
+                          <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-slate-100 flex items-center gap-1.5">
+                                <Sparkles className="w-4 h-4 text-amber-400" />
+                                <span>孤立ゴミの一括消去（小片除去）</span>
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 leading-relaxed">
+                              メイン被写体と繋がっていない、指定サイズ以下の小さなピクセル塊をまとめて透明化します。
+                            </p>
+
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-300">消去する最大サイズ</span>
+                                <div className="flex items-center gap-1">
+                                  <input
+                                    type="number"
+                                    min="1"
+                                    max="500000"
+                                    step="50"
+                                    value={islandMaxArea}
+                                    onChange={(e) => {
+                                      const v = parseInt(e.target.value, 10);
+                                      setIslandMaxArea(Number.isFinite(v) ? Math.max(1, Math.min(500000, v)) : 1);
+                                    }}
+                                    className="w-20 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-right font-mono text-[11px] text-sky-300"
+                                  />
+                                  <span className="text-[10px] text-slate-400">px²</span>
+                                </div>
+                              </div>
+                              <input
+                                type="range"
+                                min="10"
+                                max="30000"
+                                step="10"
+                                value={Math.min(30000, islandMaxArea)}
+                                onChange={(e) => setIslandMaxArea(Number(e.target.value))}
+                                className="w-full accent-amber-400"
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                onClick={() => handleRemoveSmallIslands(false)}
+                                className="py-2 px-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/60 text-amber-300 text-[11px] font-semibold transition whitespace-nowrap"
+                              >
+                                指定サイズ以下を消去
+                              </button>
+                              <button
+                                onClick={() => handleRemoveSmallIslands(true)}
+                                className="py-2 px-2 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium transition whitespace-nowrap"
+                              >
+                                最大塊だけ残す
+                              </button>
+                            </div>
                           </div>
 
                           {/* 色域指定消去 */}
@@ -7575,85 +8608,11 @@
                     </>
                   )}
 
-                  {rightTab === 'edge' && (
-                    <>
-                      {activeLayer?.type !== 'image' ? (
-                        <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-300">
-                          画像レイヤーを選択すると、エッジなじませフィルタが調整できます。
-                        </div>
-                      ) : (
-                        <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-4">
-                          <div>
-                            <h3 className="font-semibold text-slate-100 flex items-center gap-1.5">
-                              <Sparkles className="w-4 h-4 text-sky-400" />
-                              <span>非破壊エッジなじませフィルタ</span>
-                            </h3>
-                            <p className="text-[11px] text-slate-400 mt-1">
-                              背景のフリンジを削り、輪郭を柔らかくして自然に溶け込ませます。
-                            </p>
-                          </div>
-
-                          <div className="space-y-1.5">
-                            <div className="flex justify-between">
-                              <span className="text-slate-200 font-medium">境界を内側へ削る (Choke / 収縮)</span>
-                              <span className="font-mono text-sky-300">{activeLayer.edgeRefinement.choke} px</span>
-                            </div>
-                            <input
-                              type="range" min="-4" max="8" step="1"
-                              value={activeLayer.edgeRefinement.choke}
-                              onChange={(e) => updateImageLayerParams('edgeRefinement', 'choke', Number(e.target.value))}
-                              className="w-full accent-sky-400"
-                            />
-                          </div>
-
-                          <div className="space-y-1.5">
-                            <div className="flex justify-between">
-                              <span className="text-slate-200 font-medium">境界フェザーぼかし (Feather)</span>
-                              <span className="font-mono text-sky-300">{activeLayer.edgeRefinement.feather} px</span>
-                            </div>
-                            <input
-                              type="range" min="0" max="15" step="1"
-                              value={activeLayer.edgeRefinement.feather}
-                              onChange={(e) => updateImageLayerParams('edgeRefinement', 'feather', Number(e.target.value))}
-                              className="w-full accent-sky-400"
-                            />
-                          </div>
-
-                          <div className="space-y-1.5">
-                            <div className="flex justify-between">
-                              <span className="text-slate-200 font-medium">背景光の回り込み (Light Wrap)</span>
-                              <span className="font-mono text-amber-300">{activeLayer.edgeRefinement.lightWrap}%</span>
-                            </div>
-                            <input
-                              type="range" min="0" max="100" step="2"
-                              value={activeLayer.edgeRefinement.lightWrap}
-                              onChange={(e) => updateImageLayerParams('edgeRefinement', 'lightWrap', Number(e.target.value))}
-                              className="w-full accent-amber-400"
-                            />
-                          </div>
-
-                          <label className="pt-2 border-t border-slate-700 flex items-center justify-between cursor-pointer">
-                            <div>
-                              <div className="text-slate-200 font-medium">デフリンジ（色かぶり除去）</div>
-                              <div className="text-[10px] text-slate-400">輪郭ピクセルを被写体の色で浄化</div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={activeLayer.edgeRefinement.defringe}
-                              onChange={(e) => updateImageLayerParams('edgeRefinement', 'defringe', e.target.checked)}
-                              className="rounded accent-sky-400 w-4 h-4"
-                            />
-                          </label>
-                        </div>
-                      )}
-                    </>
-                  )}
-
                   {rightTab === 'adjust' && (
                     <>
                       {activeLayer?.type !== 'image' ? (
                         <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-300">
-                          画像レイヤーを選択すると色調補正ができます。
+                          画像レイヤーを選択すると、色調補正や境界のなじませ調整ができます。
                         </div>
                       ) : (
                         <div className="space-y-4">
@@ -7716,6 +8675,70 @@
                                 />
                               </div>
                             ))}
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-4">
+                            <div>
+                              <h3 className="font-semibold text-slate-100 flex items-center gap-1.5">
+                                <Sparkles className="w-4 h-4 text-sky-400" />
+                                <span>非破壊エッジなじませフィルタ</span>
+                              </h3>
+                              <p className="text-[11px] text-slate-400 mt-1">
+                                背景のフリンジを削り、輪郭を柔らかくして自然に溶け込ませます。
+                              </p>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="flex justify-between">
+                                <span className="text-slate-200 font-medium">境界を内側へ削る (Choke / 収縮)</span>
+                                <span className="font-mono text-sky-300">{activeLayer.edgeRefinement.choke} px</span>
+                              </div>
+                              <input
+                                type="range" min="-4" max="8" step="1"
+                                value={activeLayer.edgeRefinement.choke}
+                                onChange={(e) => updateImageLayerParams('edgeRefinement', 'choke', Number(e.target.value))}
+                                className="w-full accent-sky-400"
+                              />
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="flex justify-between">
+                                <span className="text-slate-200 font-medium">境界フェザーぼかし (Feather)</span>
+                                <span className="font-mono text-sky-300">{activeLayer.edgeRefinement.feather} px</span>
+                              </div>
+                              <input
+                                type="range" min="0" max="15" step="1"
+                                value={activeLayer.edgeRefinement.feather}
+                                onChange={(e) => updateImageLayerParams('edgeRefinement', 'feather', Number(e.target.value))}
+                                className="w-full accent-sky-400"
+                              />
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="flex justify-between">
+                                <span className="text-slate-200 font-medium">背景光の回り込み (Light Wrap)</span>
+                                <span className="font-mono text-amber-300">{activeLayer.edgeRefinement.lightWrap}%</span>
+                              </div>
+                              <input
+                                type="range" min="0" max="100" step="2"
+                                value={activeLayer.edgeRefinement.lightWrap}
+                                onChange={(e) => updateImageLayerParams('edgeRefinement', 'lightWrap', Number(e.target.value))}
+                                className="w-full accent-amber-400"
+                              />
+                            </div>
+
+                            <label className="pt-2 border-t border-slate-700 flex items-center justify-between cursor-pointer">
+                              <div>
+                                <div className="text-slate-200 font-medium">デフリンジ（色かぶり除去）</div>
+                                <div className="text-[10px] text-slate-400">輪郭ピクセルを被写体の色で浄化</div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={activeLayer.edgeRefinement.defringe}
+                                onChange={(e) => updateImageLayerParams('edgeRefinement', 'defringe', e.target.checked)}
+                                className="rounded accent-sky-400 w-4 h-4"
+                              />
+                            </label>
                           </div>
                         </div>
                       )}
@@ -8585,7 +9608,7 @@
                                       <span>長さ</span><span className="font-mono text-orange-300">{curLen}px</span>
                                     </div>
                                     <input
-                                      type="range" min="0" max="200"
+                                      type="range" min="0" max="600"
                                       value={curLen}
                                       onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, tailLength: Number(e.target.value) } }))}
                                       className="w-full accent-orange-400"
@@ -8701,7 +9724,7 @@
                                   </button>
                                 </div>
                                 <p className="text-[10px] text-slate-400 leading-snug">
-                                  キャンバス上の黄色丸をタップ＆ドラッグで任意のトゲ1本だけ向き・長さを伸ばせます。
+                                  キャンバス上の黄色丸をタップ＆ドラッグで任意のトゲ1本だけ向き・長さを伸ばせます（キャンバス外まで伸ばせます）。
                                 </p>
                                 <div className="flex items-center gap-2">
                                   <span className="text-[10px] text-slate-300 shrink-0">トゲ番号:</span>
@@ -8721,7 +9744,7 @@
                                       <span>トゲ長さ</span><span className="font-mono text-amber-300">{Math.round((ov.lengthScale ?? 1) * 100)}%</span>
                                     </div>
                                     <input
-                                      type="range" min="0.25" max="2.6" step="0.05"
+                                      type="range" min="0.25" max="8.0" step="0.05"
                                       value={ov.lengthScale ?? 1}
                                       onChange={(e) => {
                                         const val = Number(e.target.value);
@@ -8767,15 +9790,15 @@
                             );
                           })()}
 
-                          {/* トゲ数・内径比（星・叫び・雲・サンバースト用） */}
-                          {['star', 'speech_shout', 'speech_cloud', 'sunburst'].includes(activeLayer.shapeStyle.shapeType) && (
+                          {/* トゲ数・深さ（星・叫び・サンバースト用） */}
+                          {(activeLayer.shapeStyle.shapeType === 'star' || activeLayer.shapeStyle.shapeType === 'speech_shout' || activeLayer.shapeStyle.shapeType === 'sunburst') && (
                             <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-700/60">
                               <div>
                                 <div className="flex justify-between text-[10px] text-slate-300">
-                                  <span>トゲ・山数</span><span className="font-mono text-amber-300">{activeLayer.shapeStyle.spikes || 12}</span>
+                                  <span>トゲ・光線数</span><span className="font-mono text-amber-300">{activeLayer.shapeStyle.spikes || 12}</span>
                                 </div>
                                 <input
-                                  type="range" min="3" max="48"
+                                  type="range" min="3" max="40" step="1"
                                   value={activeLayer.shapeStyle.spikes || 12}
                                   onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, spikes: Number(e.target.value) } }))}
                                   className="w-full accent-amber-400"
@@ -8924,77 +9947,77 @@
                               </div>
                             ) : (
                               <>
-                            <div className="flex items-center gap-2">
-                              <div className="flex items-center gap-1 flex-1">
-                                <input
-                                  type="color"
-                                  value={(activeLayer.shapeStyle.color1 || '#FFFFFF').startsWith('#') ? activeLayer.shapeStyle.color1 : '#0F172A'}
-                                  onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, color1: e.target.value } }))}
-                                  className="w-7 h-7 rounded cursor-pointer bg-transparent shrink-0"
-                                />
-                                <button
-                                  onClick={() => updateShapeLayer(l => ({
-                                    ...l,
-                                    shapeStyle: { ...l.shapeStyle, color1: l.shapeStyle.color1 === 'transparent' ? '#FFFFFF' : 'transparent' }
-                                  }))}
-                                  className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
-                                    activeLayer.shapeStyle.color1 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
-                                  }`}
-                                  title="塗り色1を透明（塗りなし）に切り替え"
-                                />
-                                <span className="text-[10px] text-slate-300 truncate">
-                                  {activeLayer.shapeStyle.color1 === 'transparent' ? '透明' : '塗り色1'}
-                                </span>
-                              </div>
-                              {activeLayer.shapeStyle.fillType !== 'solid' && (
-                                <div className="flex items-center gap-1 flex-1">
-                                  <input
-                                    type="color"
-                                    value={(activeLayer.shapeStyle.color2 || '#000000').startsWith('#') ? activeLayer.shapeStyle.color2 : '#000000'}
-                                    onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, color2: e.target.value } }))}
-                                    className="w-7 h-7 rounded cursor-pointer bg-transparent shrink-0"
-                                  />
-                                  <button
-                                    onClick={() => updateShapeLayer(l => ({
-                                      ...l,
-                                      shapeStyle: { ...l.shapeStyle, color2: l.shapeStyle.color2 === 'transparent' ? '#000000' : 'transparent' }
-                                    }))}
-                                    className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
-                                      activeLayer.shapeStyle.color2 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
-                                    }`}
-                                    title="塗り色2を透明に切り替え"
-                                  />
-                                  <span className="text-[10px] text-slate-300 truncate">
-                                    {activeLayer.shapeStyle.color2 === 'transparent' ? '透明' : '塗り色2'}
-                                  </span>
+                                <div className="flex items-center gap-2">
+                                  <div className="flex items-center gap-1 flex-1">
+                                    <input
+                                      type="color"
+                                      value={(activeLayer.shapeStyle.color1 || '#FFFFFF').startsWith('#') ? activeLayer.shapeStyle.color1 : '#0F172A'}
+                                      onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, color1: e.target.value } }))}
+                                      className="w-7 h-7 rounded cursor-pointer bg-transparent shrink-0"
+                                    />
+                                    <button
+                                      onClick={() => updateShapeLayer(l => ({
+                                        ...l,
+                                        shapeStyle: { ...l.shapeStyle, color1: l.shapeStyle.color1 === 'transparent' ? '#FFFFFF' : 'transparent' }
+                                      }))}
+                                      className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
+                                        activeLayer.shapeStyle.color1 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
+                                      }`}
+                                      title="塗り色1を透明（塗りなし）に切り替え"
+                                    />
+                                    <span className="text-[10px] text-slate-300 truncate">
+                                      {activeLayer.shapeStyle.color1 === 'transparent' ? '透明' : '塗り色1'}
+                                    </span>
+                                  </div>
+                                  {activeLayer.shapeStyle.fillType !== 'solid' && (
+                                    <div className="flex items-center gap-1 flex-1">
+                                      <input
+                                        type="color"
+                                        value={(activeLayer.shapeStyle.color2 || '#000000').startsWith('#') ? activeLayer.shapeStyle.color2 : '#000000'}
+                                        onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, color2: e.target.value } }))}
+                                        className="w-7 h-7 rounded cursor-pointer bg-transparent shrink-0"
+                                      />
+                                      <button
+                                        onClick={() => updateShapeLayer(l => ({
+                                          ...l,
+                                          shapeStyle: { ...l.shapeStyle, color2: l.shapeStyle.color2 === 'transparent' ? '#000000' : 'transparent' }
+                                        }))}
+                                        className={`w-6 h-6 rounded border shrink-0 tarosa-transparent-swatch transition ${
+                                          activeLayer.shapeStyle.color2 === 'transparent' ? 'ring-2 ring-rose-500 border-rose-500' : 'border-slate-500 opacity-75 hover:opacity-100'
+                                        }`}
+                                        title="塗り色2を透明に切り替え"
+                                      />
+                                      <span className="text-[10px] text-slate-300 truncate">
+                                        {activeLayer.shapeStyle.color2 === 'transparent' ? '透明' : '塗り色2'}
+                                      </span>
+                                    </div>
+                                  )}
                                 </div>
-                              )}
-                            </div>
 
-                            {activeLayer.shapeStyle.fillType === 'gradient' && (
-                              <div>
-                                <div className="flex justify-between text-[10px] text-slate-400">
-                                  <span>グラデ角度</span><span>{activeLayer.shapeStyle.gradAngle ?? 180}°</span>
-                                </div>
-                                <input
-                                  type="range" min="0" max="360" step="5"
-                                  value={activeLayer.shapeStyle.gradAngle ?? 180}
-                                  onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, gradAngle: Number(e.target.value) } }))}
-                                  className="w-full accent-emerald-400"
-                                />
-                              </div>
-                            )}
+                                {activeLayer.shapeStyle.fillType === 'gradient' && (
+                                  <div>
+                                    <div className="flex justify-between text-[10px] text-slate-400">
+                                      <span>グラデ角度</span><span>{activeLayer.shapeStyle.gradAngle ?? 180}°</span>
+                                    </div>
+                                    <input
+                                      type="range" min="0" max="360" step="5"
+                                      value={activeLayer.shapeStyle.gradAngle ?? 180}
+                                      onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, gradAngle: Number(e.target.value) } }))}
+                                      className="w-full accent-emerald-400"
+                                    />
+                                  </div>
+                                )}
                               </>
                             )}
                           </div>
 
-                          {/* フチどり＆シャドウ */}
+                          {/* 枠線＆ドロップシャドウ */}
                           <div className="pt-1 border-t border-slate-700/60 space-y-2">
                             <div className="flex items-center gap-2">
-                              <span className="text-[10px] text-slate-400 w-10">枠線</span>
+                              <span className="text-[10px] text-slate-300 shrink-0">枠線:</span>
                               <input
                                 type="color"
-                                value={activeLayer.shapeStyle.strokeColor || '#0F172A'}
+                                value={(activeLayer.shapeStyle.strokeColor || '#0F172A').startsWith('#') ? activeLayer.shapeStyle.strokeColor : '#0F172A'}
                                 onChange={(e) => updateShapeLayer(l => ({ ...l, shapeStyle: { ...l.shapeStyle, strokeColor: e.target.value } }))}
                                 className="w-7 h-7 rounded cursor-pointer bg-transparent"
                               />
@@ -9022,13 +10045,13 @@
                               </label>
                               {activeLayer.shapeStyle.shadow?.enabled && (
                                 <input
-                                  type="range" min="0" max="30"
-                                  value={activeLayer.shapeStyle.shadow?.blur ?? 8}
+                                  type="color"
+                                  value={(activeLayer.shapeStyle.shadow?.color || '#000000').startsWith('#') ? activeLayer.shapeStyle.shadow.color : '#000000'}
                                   onChange={(e) => updateShapeLayer(l => ({
                                     ...l,
-                                    shapeStyle: { ...l.shapeStyle, shadow: { ...l.shapeStyle.shadow, blur: Number(e.target.value) } }
+                                    shapeStyle: { ...l.shapeStyle, shadow: { ...l.shapeStyle.shadow, color: e.target.value } }
                                   }))}
-                                  className="w-28 accent-sky-400"
+                                  className="w-6 h-6 rounded cursor-pointer bg-transparent"
                                 />
                               )}
                             </div>
@@ -9190,6 +10213,407 @@
                                 >
                                   メッシュ点リセット
                                 </button>
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {rightTab === 'outline' && (
+                    <div className="space-y-4">
+                      {(() => {
+                        const selCount = selectedLayerIds.length > 0 ? selectedLayerIds.length : (activeLayerId ? 1 : 0);
+                        if (selCount === 0) {
+                          return (
+                            <div className="p-4 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-300 space-y-2">
+                              <p className="font-semibold text-amber-300">レイヤーを選択してください</p>
+                              <p className="text-[11px] text-slate-400 leading-relaxed">
+                                文字・図形・画像を1つ以上（複数選択やフォルダも可）選ぶと、周囲を一括で囲むタイトルロゴ用の縁取りが作成できます。
+                              </p>
+                            </div>
+                          );
+                        }
+
+                        const outline = targetOutlineFolder?.outline || createDefaultFolderOutline();
+                        const isEnabled = !!outline.enabled;
+
+                        const updateOutlineField = (fn) => {
+                          applyOutlineToSelection((cur) => {
+                            const next = JSON.parse(JSON.stringify(cur));
+                            next.enabled = true;
+                            fn(next);
+                            return next;
+                          }, null, false);
+                        };
+
+                        return (
+                          <>
+                            {/* ステータス＆ON/OFFヘッダー */}
+                            <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-100 flex items-center gap-1.5">
+                                    <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+                                    <span className="truncate">一括縁取り（ロゴ外枠）</span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                                    {targetOutlineFolder
+                                      ? `対象：${targetOutlineFolder.name}（リアルタイム追従）`
+                                      : `対象：選択中 ${selCount} 個（ONで自動グループ化）`}
+                                  </div>
+                                </div>
+                                <button
+                                  onClick={() => {
+                                    applyOutlineToSelection(
+                                      (cur) => ({ ...cur, enabled: !isEnabled }),
+                                      !isEnabled ? '一括縁取りをONにしました' : '一括縁取りをOFFにしました',
+                                      true
+                                    );
+                                  }}
+                                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition shrink-0 whitespace-nowrap ${
+                                    isEnabled
+                                      ? 'bg-sky-500 border-sky-400 text-white shadow'
+                                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                                  }`}
+                                >
+                                  {isEnabled ? 'ON' : 'OFF'}
+                                </button>
+                              </div>
+                              <p className="text-[10px] text-slate-400 leading-relaxed">
+                                文字や図形を後から動かしたり書き直しても、外側の縁取りが自動でついてきます。
+                              </p>
+                            </div>
+
+                            {/* ワンタップ仕上げプリセット（2列均等グリッド） */}
+                            <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-2.5">
+                              <div className="font-semibold text-slate-100 text-[11px]">ワンタップ仕上げプリセット</div>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {FOLDER_OUTLINE_PRESETS.map(preset => (
+                                  <button
+                                    key={preset.id}
+                                    onClick={() => {
+                                      applyOutlineToSelection(
+                                        () => JSON.parse(JSON.stringify(preset.config)),
+                                        `「${preset.name}」を適用しました`,
+                                        true
+                                      );
+                                    }}
+                                    className="px-2.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium flex items-center justify-between gap-1.5 transition"
+                                  >
+                                    <span className="truncate">{preset.name}</span>
+                                    <span className="flex items-center -space-x-1 shrink-0">
+                                      {preset.preview.map((col, ci) => (
+                                        <span
+                                          key={ci}
+                                          className="w-3 h-3 rounded-full border border-slate-400/80"
+                                          style={{ backgroundColor: col }}
+                                        />
+                                      ))}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* 基本形状：すき間埋め＆角の丸み */}
+                            <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                              <div className="font-semibold text-slate-100 text-[11px]">シルエット形状・すき間埋め</div>
+
+                              <div className="space-y-1.5">
+                                <div className="flex justify-between">
+                                  <span className="text-slate-200 font-medium">すき間埋め（穴埋め）</span>
+                                  <span className="font-mono text-sky-300">{outline.gapFill || 0} px</span>
+                                </div>
+                                <input
+                                  type="range" min="0" max="120" step="2"
+                                  value={outline.gapFill || 0}
+                                  disabled={outline.joinStyle === 'flat'}
+                                  onChange={(e) => updateOutlineField(o => { o.gapFill = Number(e.target.value); })}
+                                  className="w-full accent-sky-400 disabled:opacity-40"
+                                />
+                                <p className="text-[10px] text-slate-400">
+                                  {outline.joinStyle === 'flat'
+                                    ? '「フラット」選択中は外周を直線でピンと張って自動で一体化します。'
+                                    : '文字と図形の間の隙間を埋めて、ステッカーのようにひと塊にします。'}
+                                </p>
+                              </div>
+
+                              <div className="grid grid-cols-3 gap-1.5 pt-1">
+                                {[
+                                  { id: 'round', label: '丸み' },
+                                  { id: 'sharp', label: 'シャープ' },
+                                  { id: 'flat', label: 'フラット直線' }
+                                ].map(opt => (
+                                  <button
+                                    key={opt.id}
+                                    onClick={() => updateOutlineField(o => { o.joinStyle = opt.id; })}
+                                    className={`py-1.5 px-1.5 rounded-lg text-[11px] font-medium border transition whitespace-nowrap ${
+                                      (outline.joinStyle || 'round') === opt.id
+                                        ? 'bg-sky-500/20 border-sky-400 text-sky-300 font-bold'
+                                        : 'bg-slate-900 hover:bg-slate-700 border-slate-700 text-slate-300'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* 多重フチ設定（最大3重） */}
+                            <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                              <div className="font-semibold text-slate-100 text-[11px]">多重フチ（内側から最大3重）</div>
+
+                              {(outline.strokes || createDefaultFolderOutline().strokes).map((st, sIdx) => (
+                                <div key={sIdx} className="p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/80 space-y-2.5">
+                                  <div className="flex items-center justify-between">
+                                    <label className="flex items-center gap-2 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={!!st.enabled}
+                                        onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].enabled = e.target.checked; })}
+                                        className="rounded accent-sky-400 w-3.5 h-3.5"
+                                      />
+                                      <span className="font-semibold text-slate-200 text-[11px]">
+                                        フチ {sIdx + 1}（{sIdx === 0 ? '内側' : sIdx === 1 ? '中間' : '外側'}）
+                                      </span>
+                                    </label>
+                                    {st.enabled && (
+                                      <span className="font-mono text-[11px] text-sky-300">{st.width} px</span>
+                                    )}
+                                  </div>
+
+                                  {st.enabled && (
+                                    <div className="space-y-2 pt-1 border-t border-slate-800">
+                                      <input
+                                        type="range" min="1" max="48" step="1"
+                                        value={st.width}
+                                        onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].width = Number(e.target.value); })}
+                                        className="w-full accent-sky-400"
+                                      />
+
+                                      <div className="grid grid-cols-2 gap-1.5">
+                                        {[
+                                          { id: 'solid', label: '単色' },
+                                          { id: 'gradient', label: 'グラデーション' }
+                                        ].map(ft => (
+                                          <button
+                                            key={ft.id}
+                                            onClick={() => updateOutlineField(o => { o.strokes[sIdx].fillType = ft.id; })}
+                                            className={`py-1 px-2 rounded text-[10px] font-medium border transition ${
+                                              (st.fillType || 'solid') === ft.id
+                                                ? 'bg-sky-500/20 border-sky-400 text-sky-300 font-bold'
+                                                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+                                            }`}
+                                          >
+                                            {ft.label}
+                                          </button>
+                                        ))}
+                                      </div>
+
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                                            <input
+                                              type="color"
+                                              value={st.color || '#FFFFFF'}
+                                              onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].color = e.target.value; })}
+                                              className="w-7 h-6 rounded cursor-pointer bg-transparent"
+                                            />
+                                            <span>{st.fillType === 'gradient' ? '色1' : 'フチ色'}</span>
+                                          </label>
+                                          {st.fillType === 'gradient' && (
+                                            <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                                              <input
+                                                type="color"
+                                                value={st.color2 || '#EC4899'}
+                                                onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].color2 = e.target.value; })}
+                                                className="w-7 h-6 rounded cursor-pointer bg-transparent"
+                                              />
+                                              <span>色2</span>
+                                            </label>
+                                          )}
+                                        </div>
+
+                                        <label className="flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={!!st.dashed}
+                                            onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].dashed = e.target.checked; })}
+                                            className="rounded accent-sky-400 w-3.5 h-3.5"
+                                          />
+                                          <span>縫い目破線</span>
+                                        </label>
+                                      </div>
+
+                                      {st.fillType === 'gradient' && (
+                                        <div className="space-y-1">
+                                          <div className="flex justify-between text-[10px]">
+                                            <span className="text-slate-400">グラデ角度</span>
+                                            <span className="font-mono text-sky-300">{st.gradAngle ?? 180}°</span>
+                                          </div>
+                                          <input
+                                            type="range" min="0" max="360" step="5"
+                                            value={st.gradAngle ?? 180}
+                                            onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].gradAngle = Number(e.target.value); })}
+                                            className="w-full accent-sky-400"
+                                          />
+                                        </div>
+                                      )}
+
+                                      <div className="space-y-1">
+                                        <div className="flex justify-between text-[10px]">
+                                          <span className="text-slate-400">不透明度</span>
+                                          <span className="font-mono text-sky-300">{st.opacity ?? 100}%</span>
+                                        </div>
+                                        <input
+                                          type="range" min="10" max="100" step="5"
+                                          value={st.opacity ?? 100}
+                                          onChange={(e) => updateOutlineField(o => { o.strokes[sIdx].opacity = Number(e.target.value); })}
+                                          className="w-full accent-sky-400"
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+
+                            {/* 仕上げ装飾：落ち影・3D立体押し出し・外側発光 */}
+                            <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                              <div className="font-semibold text-slate-100 text-[11px]">仕上げ装飾（影・立体・発光）</div>
+
+                              {/* 落ち影 */}
+                              <div className="p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/80 space-y-2">
+                                <label className="flex items-center justify-between cursor-pointer">
+                                  <span className="font-semibold text-slate-200 text-[11px]">落ち影（ドロップシャドウ）</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={!!outline.shadow?.enabled}
+                                    onChange={(e) => updateOutlineField(o => { o.shadow.enabled = e.target.checked; })}
+                                    className="rounded accent-sky-400 w-3.5 h-3.5"
+                                  />
+                                </label>
+                                {outline.shadow?.enabled && (
+                                  <div className="space-y-2 pt-1.5 border-t border-slate-800">
+                                    <div className="flex items-center justify-between">
+                                      <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                                        <input
+                                          type="color"
+                                          value={outline.shadow.color || '#0F172A'}
+                                          onChange={(e) => updateOutlineField(o => { o.shadow.color = e.target.value; })}
+                                          className="w-7 h-6 rounded cursor-pointer bg-transparent"
+                                        />
+                                        <span>影の色</span>
+                                      </label>
+                                      <span className="text-[10px] text-slate-400">濃さ {outline.shadow.opacity ?? 40}%</span>
+                                    </div>
+                                    <input
+                                      type="range" min="5" max="100" step="5"
+                                      value={outline.shadow.opacity ?? 40}
+                                      onChange={(e) => updateOutlineField(o => { o.shadow.opacity = Number(e.target.value); })}
+                                      className="w-full accent-sky-400"
+                                    />
+                                    <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>ぼかし</span><span>{outline.shadow.blur}</span></div>
+                                        <input type="range" min="0" max="40" value={outline.shadow.blur ?? 10} onChange={(e) => updateOutlineField(o => { o.shadow.blur = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>横X</span><span>{outline.shadow.offsetX}</span></div>
+                                        <input type="range" min="-30" max="30" value={outline.shadow.offsetX ?? 0} onChange={(e) => updateOutlineField(o => { o.shadow.offsetX = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>縦Y</span><span>{outline.shadow.offsetY}</span></div>
+                                        <input type="range" min="-30" max="30" value={outline.shadow.offsetY ?? 6} onChange={(e) => updateOutlineField(o => { o.shadow.offsetY = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* 3D立体押し出し */}
+                              <div className="p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/80 space-y-2">
+                                <label className="flex items-center justify-between cursor-pointer">
+                                  <span className="font-semibold text-slate-200 text-[11px]">3D立体押し出し（ブロック影）</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={!!outline.extrude?.enabled}
+                                    onChange={(e) => updateOutlineField(o => { o.extrude.enabled = e.target.checked; })}
+                                    className="rounded accent-sky-400 w-3.5 h-3.5"
+                                  />
+                                </label>
+                                {outline.extrude?.enabled && (
+                                  <div className="space-y-2 pt-1.5 border-t border-slate-800">
+                                    <div className="flex items-center gap-3">
+                                      <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                                        <input
+                                          type="color"
+                                          value={outline.extrude.color || '#312E81'}
+                                          onChange={(e) => updateOutlineField(o => { o.extrude.color = e.target.value; })}
+                                          className="w-7 h-6 rounded cursor-pointer bg-transparent"
+                                        />
+                                        <span>手前色</span>
+                                      </label>
+                                      <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                                        <input
+                                          type="color"
+                                          value={outline.extrude.color2 || '#1E1B4B'}
+                                          onChange={(e) => updateOutlineField(o => { o.extrude.color2 = e.target.value; })}
+                                          className="w-7 h-6 rounded cursor-pointer bg-transparent"
+                                        />
+                                        <span>奥色</span>
+                                      </label>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2 text-[10px]">
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>厚み</span><span>{outline.extrude.depth}px</span></div>
+                                        <input type="range" min="2" max="40" value={outline.extrude.depth ?? 12} onChange={(e) => updateOutlineField(o => { o.extrude.depth = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>方向</span><span>{outline.extrude.angle}°</span></div>
+                                        <input type="range" min="0" max="360" step="5" value={outline.extrude.angle ?? 135} onChange={(e) => updateOutlineField(o => { o.extrude.angle = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* 外側発光（ネオン・オーラ） */}
+                              <div className="p-2.5 rounded-lg bg-slate-800/60 border border-slate-700/80 space-y-2">
+                                <label className="flex items-center justify-between cursor-pointer">
+                                  <span className="font-semibold text-slate-200 text-[11px]">外側発光（ネオン・オーラ）</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={!!outline.glow?.enabled}
+                                    onChange={(e) => updateOutlineField(o => { o.glow.enabled = e.target.checked; })}
+                                    className="rounded accent-sky-400 w-3.5 h-3.5"
+                                  />
+                                </label>
+                                {outline.glow?.enabled && (
+                                  <div className="space-y-2 pt-1.5 border-t border-slate-800">
+                                    <label className="flex items-center gap-1.5 text-[10px] text-slate-300">
+                                      <input
+                                        type="color"
+                                        value={outline.glow.color || '#38BDF8'}
+                                        onChange={(e) => updateOutlineField(o => { o.glow.color = e.target.value; })}
+                                        className="w-7 h-6 rounded cursor-pointer bg-transparent"
+                                      />
+                                      <span>発光色</span>
+                                    </label>
+                                    <div className="grid grid-cols-2 gap-2 text-[10px]">
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>広がり</span><span>{outline.glow.blur}px</span></div>
+                                        <input type="range" min="4" max="50" value={outline.glow.blur ?? 20} onChange={(e) => updateOutlineField(o => { o.glow.blur = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                      <div>
+                                        <div className="flex justify-between text-slate-400"><span>強さ</span><span>{outline.glow.strength}%</span></div>
+                                        <input type="range" min="10" max="100" step="5" value={outline.glow.strength ?? 80} onChange={(e) => updateOutlineField(o => { o.glow.strength = Number(e.target.value); })} className="w-full accent-sky-400" />
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </>
@@ -9507,6 +10931,19 @@
                               </button>
 
                               <FolderOpenIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              {folder.outline?.enabled && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleSelectFolderLayers(folder.id);
+                                    setRightTab('outline');
+                                  }}
+                                  className="text-sky-400 hover:text-sky-300 shrink-0"
+                                  title="一括縁取りがON（クリックで縁取りタブを開く）"
+                                >
+                                  <Sparkles className="w-3 h-3" />
+                                </button>
+                              )}
                               <span
                                 onDoubleClick={(e) => {
                                   e.stopPropagation();
@@ -9545,8 +10982,12 @@
                           {(!folder || !folder.collapsed) && (
                             <div
                               data-layer-drop-id={layer.id}
-                              draggable
+                              draggable={sliderDraggingLayerId !== layer.id}
                               onDragStart={(e) => {
+                                if (sliderDraggingLayerId === layer.id || e.target.closest('input, button, select')) {
+                                  e.preventDefault();
+                                  return;
+                                }
                                 setDragLayerKey(layer.id);
                                 e.dataTransfer.effectAllowed = 'move';
                               }}
@@ -9651,11 +11092,23 @@
 
                               <div className="flex-1 min-w-0">
                                 <div className="text-xs font-medium truncate">{layer.name}</div>
-                                <div className="flex items-center gap-1.5 mt-1" onClick={(e) => e.stopPropagation()}>
+                                <div
+                                  className="flex items-center gap-1.5 mt-1"
+                                  onClick={(e) => e.stopPropagation()}
+                                  onMouseEnter={() => setSliderDraggingLayerId(layer.id)}
+                                  onMouseLeave={() => setSliderDraggingLayerId(null)}
+                                >
                                   <span className="text-[10px] text-slate-400 shrink-0">不透明度</span>
                                   <input
                                     type="range" min="0" max="100"
+                                    draggable={false}
                                     value={layer.opacity ?? 100}
+                                    onDragStart={(e) => { e.preventDefault(); e.stopPropagation(); }}
+                                    onMouseDown={(e) => { e.stopPropagation(); setSliderDraggingLayerId(layer.id); }}
+                                    onPointerDown={(e) => { e.stopPropagation(); setSliderDraggingLayerId(layer.id); }}
+                                    onPointerUp={() => setSliderDraggingLayerId(null)}
+                                    onTouchStart={(e) => { e.stopPropagation(); setSliderDraggingLayerId(layer.id); }}
+                                    onTouchEnd={() => setSliderDraggingLayerId(null)}
                                     onChange={(e) => {
                                       const val = Number(e.target.value);
                                       setLayers(prev => prev.map(l => l.id === layer.id ? { ...l, opacity: val } : l));
