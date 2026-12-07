@@ -2388,36 +2388,16 @@
 
       const sw = srcCanvas.width;
       const sh = srcCanvas.height;
-      const padX = Math.max(24, Math.round(sw * 0.26));
-      const padY = Math.max(24, Math.round(sh * 0.26));
-      const outW = sw + padX * 2;
-      const outH = sh + padY * 2;
-
-      const srcCtx = srcCanvas.getContext('2d');
-      const srcData = srcCtx.getImageData(0, 0, sw, sh).data;
-
-      const outCanvas = document.createElement('canvas');
-      outCanvas.width = outW;
-      outCanvas.height = outH;
-      outCanvas._warpBaseW = sw;
-      outCanvas._warpBaseH = sh;
-      const outCtx = outCanvas.getContext('2d');
-      const outImg = outCtx.createImageData(outW, outH);
-      const dst = outImg.data;
-
       const preset = warp.preset || 'none';
       const b = (warp.bend ?? 35) / 100;
       const freq = warp.freq ?? 2;
       const useMesh = !!(warp.meshEnabled && warp.meshOffsets && warp.meshOffsets.some(o => Math.abs(o.dx) > 0.001 || Math.abs(o.dy) > 0.001));
       const offsets = warp.meshOffsets;
 
-      const invSw = 1 / sw;
-      const invSh = 1 / sh;
-      const maxX = sw - 1;
-      const maxY = sh - 1;
-
-      // 自由メッシュ有効時は、順写像のバウンディングボックスを事前計算して範囲外の計算を高速スキップ
+      // 自由メッシュ有効時は、順写像のバウンディングボックスを事前計算してパディングを動的拡張（大きく伸ばしても切れない）
       let meshMinU = 0, meshMaxU = 1, meshMinV = 0, meshMaxV = 1;
+      let extRatioX = 0.26;
+      let extRatioY = 0.26;
       if (useMesh) {
         meshMinU = Infinity; meshMaxU = -Infinity;
         meshMinV = Infinity; meshMaxV = -Infinity;
@@ -2434,9 +2414,36 @@
             if (fv > meshMaxV) meshMaxV = fv;
           }
         }
-        meshMinU -= 0.03; meshMaxU += 0.03;
-        meshMinV -= 0.03; meshMaxV += 0.03;
+        meshMinU -= 0.04; meshMaxU += 0.04;
+        meshMinV -= 0.04; meshMaxV += 0.04;
+        extRatioX = Math.min(2.6, Math.max(0.26, -meshMinU + 0.06, meshMaxU - 1 + 0.06));
+        extRatioY = Math.min(2.6, Math.max(0.26, -meshMinV + 0.06, meshMaxV - 1 + 0.06));
       }
+
+      const maxOutDim = 2800;
+      const maxPadX = Math.max(24, Math.floor((maxOutDim - sw) / 2));
+      const maxPadY = Math.max(24, Math.floor((maxOutDim - sh) / 2));
+      const padX = Math.min(maxPadX, Math.max(24, Math.round(sw * extRatioX)));
+      const padY = Math.min(maxPadY, Math.max(24, Math.round(sh * extRatioY)));
+      const outW = sw + padX * 2;
+      const outH = sh + padY * 2;
+
+      const srcCtx = srcCanvas.getContext('2d');
+      const srcData = srcCtx.getImageData(0, 0, sw, sh).data;
+
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = outW;
+      outCanvas.height = outH;
+      outCanvas._warpBaseW = sw;
+      outCanvas._warpBaseH = sh;
+      const outCtx = outCanvas.getContext('2d');
+      const outImg = outCtx.createImageData(outW, outH);
+      const dst = outImg.data;
+
+      const invSw = 1 / sw;
+      const invSh = 1 / sh;
+      const maxX = sw - 1;
+      const maxY = sh - 1;
 
       for (let oy = 0; oy < outH; oy++) {
         const v0 = (oy - padY) * invSh;
@@ -3585,6 +3592,7 @@
       const [dragLayerKey, setDragLayerKey] = useState(null); // layerId または 'folder:<folderId>'
       const [dragOverLayerId, setDragOverLayerId] = useState(null);
       const [sliderDraggingLayerId, setSliderDraggingLayerId] = useState(null);
+      const [mobileSaveModal, setMobileSaveModal] = useState(null); // { type: 'image'|'project', filename, dataUrl, blob, title }
       const touchDragRef = useRef({ active: false, sourceKey: null });
       const groupSliderRef = useRef(null);
       const lastEditedAxisRef = useRef('x'); // 'x' | 'y'（比率戻すで直前に調整した側を基準にする）
@@ -5881,8 +5889,8 @@
             const baseH = targetLayer.processedCanvas?._warpBaseH || targetLayer.height;
             const u = lx / baseW + 0.5;
             const v = ly / baseH + 0.5;
-            const nextDx = Number(Math.max(-0.55, Math.min(0.55, u - gridI * 0.5)).toFixed(3));
-            const nextDy = Number(Math.max(-0.55, Math.min(0.55, v - gridJ * 0.5)).toFixed(3));
+            const nextDx = Number(Math.max(-2.5, Math.min(2.5, u - gridI * 0.5)).toFixed(3));
+            const nextDy = Number(Math.max(-2.5, Math.min(2.5, v - gridJ * 0.5)).toFixed(3));
 
             setLayers(prev => prev.map(l => {
               if (l.id !== targetLayer.id) return l;
@@ -6690,14 +6698,86 @@
         img.src = stamp.dataUrl;
       };
 
-      const handleExportImage = (onlyActiveLayer = false) => {
+      // DataURLを安全にBlobへ変換（iOS Safari / ホーム画面Webアプリ対応）
+      const dataUrlToBlob = (dataUrl) => {
+        const [meta, b64] = dataUrl.split(',');
+        const mime = (meta.match(/:(.*?);/) || [])[1] || 'application/octet-stream';
+        const bin = atob(b64);
+        const len = bin.length;
+        const arr = new Uint8Array(len);
+        for (let i = 0; i < len; i++) arr[i] = bin.charCodeAt(i);
+        return new Blob([arr], { type: mime });
+      };
+
+      // iPhone / iPad 判定
+      const isIOSDevice = () => {
+        const ua = navigator.userAgent || '';
+        return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      };
+
+      // DOM追加＋Blob URLによる確実なファイルダウンロード
+      const triggerBlobDownload = (blob, filename) => {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        link.rel = 'noopener';
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => {
+          try { document.body.removeChild(link); } catch (_) {}
+          URL.revokeObjectURL(url);
+        }, 15000);
+      };
+
+      // PC・iPhone・iPad共通の保存／共有ヘルパー（iOSは標準共有シートで写真アプリ／ファイルアプリへ保存、非対応時は長押し保存モーダルを表示）
+      const saveFileUniversal = async ({ blob, dataUrl = null, filename, type = 'image', successToast = '' }) => {
+        const ios = isIOSDevice();
+        if (ios) {
+          // 1. Web Share API（iOS標準の共有シート：「画像を保存」で写真アプリへ、「“ファイル”に保存」でファイルアプリへ直接保存可能）
+          try {
+            if (typeof navigator.share === 'function' && typeof File === 'function') {
+              const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+              if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+                await navigator.share({ files: [file], title: filename });
+                if (successToast) showToast(successToast);
+                return;
+              }
+            }
+          } catch (err) {
+            if (err && err.name === 'AbortError') return; // ユーザーが共有シートをキャンセルした場合は終了
+          }
+
+          // 2. 共有シートが使えない環境（ローカル配信・一部PWA等）では、長押し保存＆ダウンロードモーダルを表示
+          setMobileSaveModal({
+            type,
+            filename,
+            dataUrl: dataUrl || URL.createObjectURL(blob),
+            blob,
+            title: type === 'image' ? '画像を保存（iPhone / iPad）' : 'プロジェクトを保存（iPhone / iPad）'
+          });
+          return;
+        }
+
+        // PC環境：Blob URL + DOM一時追加で大容量PNGも確実にダウンロード
+        triggerBlobDownload(blob, filename);
+        if (successToast) showToast(successToast);
+      };
+
+      const handleExportImage = async (onlyActiveLayer = false) => {
         if (onlyActiveLayer) {
           if (!activeLayer || !activeLayer.processedCanvas) return;
-          const link = document.createElement('a');
-          link.download = `${activeLayer.name || 'layer'}_transparent.png`;
-          link.href = injectPngDpi(activeLayer.processedCanvas.toDataURL('image/png'), canvasDpi);
-          link.click();
-          showToast(`「${activeLayer.name}」単体を透過PNG（${canvasDpi}dpi）として書き出しました！`);
+          const filename = `${(activeLayer.name || 'layer').replace(/[\\/:*?"<>|]/g, '_')}_transparent.png`;
+          const dataUrl = injectPngDpi(activeLayer.processedCanvas.toDataURL('image/png'), canvasDpi);
+          const blob = dataUrlToBlob(dataUrl);
+          await saveFileUniversal({
+            blob,
+            dataUrl,
+            filename,
+            type: 'image',
+            successToast: `「${activeLayer.name}」単体を透過PNG（${canvasDpi}dpi）として書き出しました！`
+          });
           return;
         }
 
@@ -6708,15 +6788,20 @@
 
         drawLayersWithFolderOutlines(ctx, layers, layerFolders, canvasSize.width, canvasSize.height);
 
-        const link = document.createElement('a');
-        link.download = `tarosa_logo_${Date.now()}.png`;
-        link.href = injectPngDpi(outCanvas.toDataURL('image/png'), canvasDpi);
-        link.click();
-        showToast(`全レイヤーの合成結果を透過PNG（${canvasSize.width}×${canvasSize.height}px / ${canvasDpi}dpi）として書き出しました！`);
+        const filename = `tarosa_logo_${Date.now()}.png`;
+        const dataUrl = injectPngDpi(outCanvas.toDataURL('image/png'), canvasDpi);
+        const blob = dataUrlToBlob(dataUrl);
+        await saveFileUniversal({
+          blob,
+          dataUrl,
+          filename,
+          type: 'image',
+          successToast: `全レイヤーの合成結果を透過PNG（${canvasSize.width}×${canvasSize.height}px / ${canvasDpi}dpi）として書き出しました！`
+        });
       };
 
       // 作業中プロジェクトデータをファイル保存（.tarosa.json：全レイヤー・マスク・ワープ・スタンプ非破壊保存）
-      const handleSaveProject = useCallback(() => {
+      const handleSaveProject = useCallback(async () => {
         try {
           const serializedLayers = layers.map(l => {
             const base = {
@@ -6787,20 +6872,20 @@
 
           const jsonStr = JSON.stringify(payload);
           const blob = new Blob([jsonStr], { type: 'application/json' });
-          const url = URL.createObjectURL(blob);
           const now = new Date();
           const pad2 = (n) => String(n).padStart(2, '0');
           const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}_${pad2(now.getHours())}${pad2(now.getMinutes())}`;
-          const link = document.createElement('a');
-          link.download = `tarosa_project_${stamp}.tarosa.json`;
-          link.href = url;
-          link.click();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-          showToast('作業中のプロジェクトデータを保存しました (.tarosa.json)');
+          const filename = `tarosa_project_${stamp}.tarosa.json`;
+          await saveFileUniversal({
+            blob,
+            filename,
+            type: 'project',
+            successToast: '作業中のプロジェクトデータを保存しました (.tarosa.json)'
+          });
         } catch (err) {
           showToast('プロジェクトデータの保存に失敗しました');
         }
-      }, [layers, canvasSize, bgPreviewMode, activeLayerId, savedStamps, showToast]);
+      }, [layers, layerFolders, canvasSize, canvasDpi, bgPreviewMode, activeLayerId, savedStamps, showToast]);
 
       // 保存したプロジェクトファイル（.tarosa.json）を読み込んで完全復元
       const handleOpenProjectFile = async (e) => {
@@ -9344,71 +9429,6 @@
                                       textStyle: {
                                         ...l.textStyle,
                                         extrude3D: { ...l.textStyle.extrude3D, enabled: d > 0, depth: d }
-                                      }
-                                    }));
-                                  }}
-                                  className="flex-1 accent-amber-400"
-                                />
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* 文字の背面に装飾図形をワンクリック配置 */}
-                          <div className="p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 space-y-2.5">
-                            <div className="flex items-center justify-between">
-                              <span className="font-semibold text-emerald-300 flex items-center gap-1.5">
-                                <ShapesIcon className="w-3.5 h-3.5" />
-                                <span>この文字の背面に装飾図形を配置</span>
-                              </span>
-                              <button
-                                onClick={() => setRightTab('shape')}
-                                className="text-[10px] text-sky-400 hover:underline"
-                              >
-                                全24種を見る →
-                              </button>
-                            </div>
-                            <div className="grid grid-cols-3 gap-1.5">
-                              {['speech_round', 'speech_shout', 'burst_32', 'scroll_wafuu', 'ribbon_banner', 'slant_band'].map(pid => {
-                                const preset = SHAPE_PRESETS.find(p => p.id === pid);
-                                if (!preset) return null;
-                                return (
-                                  <button
-                                    key={pid}
-                                    onClick={() => handleAddShapeLayer(preset, { behindActiveText: true })}
-                                    className="px-2 py-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-[10px] text-slate-200 flex items-center gap-1 truncate transition"
-                                    title={`文字の背面に「${preset.name}」を自動サイズ配置`}
-                                  >
-                                    <span>{preset.icon}</span>
-                                    <span className="truncate">{preset.name.split('（')[0]}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {rightTab === 'shape' && (
-                    <div className="space-y-4">
-                      {/* 新規手描き・ドラッグ描画ショートカット（「描く」↔「描画終了」切替＆形状選択） */}
-                      <div className={`p-3 rounded-xl border space-y-2.5 transition ${
-                        activeTool === 'draw_shape'
-                          ? 'bg-emerald-50 border-emerald-400 shadow-md'
-                          : 'bg-gradient-to-r from-emerald-950/70 to-sky-950/60 border-emerald-500/35'
-                      }`}>
-                        <div className="flex items-center justify-between gap-2">
-                          <div>
-                            <div className="font-semibold text-emerald-200">
-                              {activeTool === 'draw_shape' ? '新規図形を描画中' : 'キャンバス上に新規図形を描く'}
-                            </div>
-                            <div className="text-[10px] text-slate-300">
-                              {activeTool === 'draw_shape'
-                                ? '下の形状を選び、キャンバス上をドラッグして描画'
-                                : '手描き自由形や吹き出し・星をドラッグ作成'}
-                            </div>
-                          </div>
                           {activeTool === 'draw_shape' ? (
                             <button
                               onClick={() => {
@@ -11456,6 +11476,80 @@
                       <div className="flex justify-between"><span>キャンバス上の枠操作</span><span className="text-[10px] text-amber-300">四隅で拡大・上緑丸で回転</span></div>
                     </div>
                   </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* iPhone / iPad 向け保存プレビューモーダル（長押しで写真アプリ保存・共有シート・ダウンロード対応） */}
+          {mobileSaveModal && (
+            <div
+              className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+              onClick={() => setMobileSaveModal(null)}
+            >
+              <div
+                className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-4 shadow-2xl space-y-3 text-xs"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                  <span className="font-bold text-sm text-slate-100">{mobileSaveModal.title}</span>
+                  <button
+                    onClick={() => setMobileSaveModal(null)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300"
+                  >
+                    閉じる
+                  </button>
+                </div>
+
+                {mobileSaveModal.type === 'image' ? (
+                  <>
+                    <div className="p-2 rounded-xl bg-slate-950 border border-slate-700 flex items-center justify-center max-h-64 overflow-hidden">
+                      <img
+                        src={mobileSaveModal.dataUrl}
+                        alt={mobileSaveModal.filename}
+                        className="max-h-60 max-w-full object-contain select-auto"
+                        style={{ WebkitTouchCallout: 'default', WebkitUserSelect: 'auto' }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      上の画像を<strong>長押し →「写真に保存」</strong>でiPhoneの写真アプリへ直接保存できます。下のボタンからファイルとして保存することもできます。
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    ファイル名：<code className="font-mono text-sky-300">{mobileSaveModal.filename}</code><br />
+                    下のボタンを押して「“ファイル”に保存」またはダウンロードしてください。
+                  </p>
+                )}
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    onClick={async () => {
+                      try {
+                        if (typeof navigator.share === 'function' && typeof File === 'function') {
+                          const f = new File([mobileSaveModal.blob], mobileSaveModal.filename, { type: mobileSaveModal.blob.type });
+                          await navigator.share({ files: [f], title: mobileSaveModal.filename });
+                          setMobileSaveModal(null);
+                          return;
+                        }
+                      } catch (err) {
+                        if (err && err.name === 'AbortError') return;
+                      }
+                      showToast('このブラウザでは共有シートが使えません。「ファイル保存」または画像長押しをご利用ください');
+                    }}
+                    className="py-2 px-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-white font-semibold transition whitespace-nowrap"
+                  >
+                    共有シートで保存
+                  </button>
+                  <button
+                    onClick={() => {
+                      triggerBlobDownload(mobileSaveModal.blob, mobileSaveModal.filename);
+                      showToast(`「${mobileSaveModal.filename}」を保存しました`);
+                    }}
+                    className="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition whitespace-nowrap"
+                  >
+                    ファイル保存
+                  </button>
                 </div>
               </div>
             </div>
