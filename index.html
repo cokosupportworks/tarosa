@@ -4923,6 +4923,49 @@
         renderMainViewport();
       }, [renderMainViewport]);
 
+      // Google Fonts（日本語サブセット含む）を確実に読み込み完了まで待機するヘルパー
+      const ensureFontsLoaded = useCallback(async (textLayersList) => {
+        if (typeof document === 'undefined' || !document.fonts || !Array.isArray(textLayersList) || textLayersList.length === 0) return;
+        const tasks = [];
+        for (const l of textLayersList) {
+          if (!l || l.type !== 'text') continue;
+          const ff = l.textStyle?.fontFamily || 'sans-serif';
+          const fw = l.textStyle?.fontWeight || '900';
+          const sample = (l.text || 'あいうえおABC123').replace(/\s+/g, '') || 'A';
+          // 日本語フォントは実際に使う文字を渡すことで該当サブセットwoff2を確実にロードさせる
+          tasks.push(document.fonts.load(`${fw} 64px ${ff}`, sample).catch(() => {}));
+          // 先頭フォント名単体でも念のためロード
+          const primaryFamily = ff.split(',')[0]?.trim();
+          if (primaryFamily) {
+            tasks.push(document.fonts.load(`${fw} 64px ${primaryFamily}`, sample).catch(() => {}));
+          }
+        }
+        if (tasks.length === 0) return;
+        const timeout = new Promise(resolve => setTimeout(resolve, 3500));
+        await Promise.race([
+          Promise.all(tasks).then(() => document.fonts.ready).catch(() => {}),
+          timeout
+        ]);
+      }, []);
+
+      // 遅延ロードされたWebフォントの読み込み完了時に、既存テキストレイヤーを自動で正しいフォントへ再描画
+      useEffect(() => {
+        if (typeof document === 'undefined' || !document.fonts || typeof document.fonts.addEventListener !== 'function') return;
+        const handleFontLoaded = () => {
+          setLayers(prev => {
+            if (!prev.some(l => l.type === 'text')) return prev;
+            return prev.map(l => {
+              if (l.type !== 'text') return l;
+              const base = renderRichTextToCanvas(l);
+              const warped = applyWarpToCanvas(base, l.warp);
+              return { ...l, processedCanvas: warped, width: warped.width, height: warped.height };
+            });
+          });
+        };
+        document.fonts.addEventListener('loadingdone', handleFontLoaded);
+        return () => document.fonts.removeEventListener('loadingdone', handleFontLoaded);
+      }, []);
+
       const handleAutoFloodFillErase = () => {
         if (!activeLayer || activeLayer.type !== 'image') return;
         pushMaskHistory(activeLayer);
@@ -6333,11 +6376,22 @@
 
       const updateTextLayer = (updater) => {
         if (!activeLayer || activeLayer.type !== 'text') return;
+        let updatedTextLayer = null;
         setLayers(prev => prev.map(l => {
           if (l.id !== activeLayer.id) return l;
           const updated = updater(l);
+          updatedTextLayer = updated;
           return rebuildLayerCanvas(updated, prev);
         }));
+        if (updatedTextLayer) {
+          // テンプレート等で未ロードのGoogle Fontsに切り替わった場合、ロード完了後に即再描画
+          ensureFontsLoaded([updatedTextLayer]).then(() => {
+            setLayers(prev => prev.map(l => {
+              if (l.id !== updatedTextLayer.id || l.type !== 'text') return l;
+              return rebuildLayerCanvas(l, prev);
+            }));
+          });
+        }
       };
 
       // 指定した画像レイヤーを文字の形にくり抜き、文字の塗りとして適用する
@@ -6960,6 +7014,9 @@
               restoredLayers.push({ ...item, fillImageElement, processedCanvas: null });
             }
           }
+
+          // 全テキストレイヤーが使用しているフォント（日本語サブセット含む）の読み込み完了を待機
+          await ensureFontsLoaded(restoredLayers);
 
           // 全レイヤー（画像・文字・図形）をワープ込みでレンダリング復元
           const finalLayers = restoredLayers.map(l => rebuildLayerCanvas(l, restoredLayers));
