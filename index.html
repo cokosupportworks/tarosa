@@ -6819,18 +6819,52 @@
         if (successToast) showToast(successToast);
       };
 
+      // 透明余白を自動トリミングしてオブジェクト周りの必要最小限サイズに切り抜くヘルパー
+      const trimTransparentCanvas = (srcCanvas, margin = 2) => {
+        if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) return srcCanvas;
+        const w = srcCanvas.width;
+        const h = srcCanvas.height;
+        const ctx = srcCanvas.getContext('2d');
+        const data = ctx.getImageData(0, 0, w, h).data;
+        let minX = w, minY = h, maxX = -1, maxY = -1;
+        for (let y = 0; y < h; y++) {
+          const rowOff = y * w;
+          for (let x = 0; x < w; x++) {
+            if (data[(rowOff + x) * 4 + 3] > 2) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX < minX || maxY < minY) return srcCanvas;
+        const tx = Math.max(0, minX - margin);
+        const ty = Math.max(0, minY - margin);
+        const ex = Math.min(w - 1, maxX + margin);
+        const ey = Math.min(h - 1, maxY + margin);
+        const tw = Math.max(1, ex - tx + 1);
+        const th = Math.max(1, ey - ty + 1);
+        const trimmed = document.createElement('canvas');
+        trimmed.width = tw;
+        trimmed.height = th;
+        trimmed.getContext('2d').drawImage(srcCanvas, tx, ty, tw, th, 0, 0, tw, th);
+        return trimmed;
+      };
+
       const handleExportImage = async (onlyActiveLayer = false) => {
         if (onlyActiveLayer) {
           if (!activeLayer || !activeLayer.processedCanvas) return;
+          const trimmedSingle = trimTransparentCanvas(activeLayer.processedCanvas, 2);
           const filename = `${(activeLayer.name || 'layer').replace(/[\\/:*?"<>|]/g, '_')}_transparent.png`;
-          const dataUrl = injectPngDpi(activeLayer.processedCanvas.toDataURL('image/png'), canvasDpi);
+          const dataUrl = injectPngDpi(trimmedSingle.toDataURL('image/png'), canvasDpi);
           const blob = dataUrlToBlob(dataUrl);
           await saveFileUniversal({
             blob,
             dataUrl,
             filename,
             type: 'image',
-            successToast: `「${activeLayer.name}」単体を透過PNG（${canvasDpi}dpi）として書き出しました！`
+            successToast: `「${activeLayer.name}」単体を透過PNG（${trimmedSingle.width}×${trimmedSingle.height}px / ${canvasDpi}dpi）として書き出しました！`
           });
           return;
         }
@@ -6842,15 +6876,16 @@
 
         drawLayersWithFolderOutlines(ctx, layers, layerFolders, canvasSize.width, canvasSize.height);
 
+        const trimmedOut = trimTransparentCanvas(outCanvas, 2);
         const filename = `tarosa_logo_${Date.now()}.png`;
-        const dataUrl = injectPngDpi(outCanvas.toDataURL('image/png'), canvasDpi);
+        const dataUrl = injectPngDpi(trimmedOut.toDataURL('image/png'), canvasDpi);
         const blob = dataUrlToBlob(dataUrl);
         await saveFileUniversal({
           blob,
           dataUrl,
           filename,
           type: 'image',
-          successToast: `全レイヤーの合成結果を透過PNG（${canvasSize.width}×${canvasSize.height}px / ${canvasDpi}dpi）として書き出しました！`
+          successToast: `透過PNG（${trimmedOut.width}×${trimmedOut.height}px / ${canvasDpi}dpi・余白自動カット）を書き出しました！`
         });
       };
 
