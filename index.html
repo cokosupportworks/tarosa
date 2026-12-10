@@ -9478,6 +9478,93 @@
                             )}
                           </div>
 
+                          <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                            <div className="font-semibold text-slate-200">多重フチどり（外側→内側）</div>
+                            {activeLayer.textStyle.strokes.map((st, idx) => (
+                              <div key={idx} className="flex items-center gap-2">
+                                <span className="text-[11px] text-slate-400 w-12">フチ {idx + 1}</span>
+                                <input
+                                  type="color"
+                                  value={st.color}
+                                  onChange={(e) => updateTextLayer(l => {
+                                    const nextStrokes = [...l.textStyle.strokes];
+                                    nextStrokes[idx] = { ...nextStrokes[idx], color: e.target.value };
+                                    return { ...l, textStyle: { ...l.textStyle, strokes: nextStrokes } };
+                                  })}
+                                  className="w-7 h-7 rounded cursor-pointer bg-transparent"
+                                />
+                                <input
+                                  type="range" min="0" max="24"
+                                  value={st.width}
+                                  onChange={(e) => updateTextLayer(l => {
+                                    const nextStrokes = [...l.textStyle.strokes];
+                                    nextStrokes[idx] = { ...nextStrokes[idx], width: Number(e.target.value) };
+                                    return { ...l, textStyle: { ...l.textStyle, strokes: nextStrokes } };
+                                  })}
+                                  className="flex-1 accent-amber-400"
+                                />
+                                <span className="font-mono text-[11px] w-8 text-right">{st.width}px</span>
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-slate-200">ドロップシャドウ＆光彩</span>
+                              <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={!!activeLayer.textStyle.shadow?.enabled}
+                                  onChange={(e) => updateTextLayer(l => ({
+                                    ...l,
+                                    textStyle: {
+                                      ...l.textStyle,
+                                      shadow: { ...l.textStyle.shadow, enabled: e.target.checked }
+                                    }
+                                  }))}
+                                  className="rounded accent-sky-400"
+                                />
+                                <span className="text-slate-300">有効</span>
+                              </label>
+                            </div>
+
+                            {activeLayer.textStyle.shadow?.enabled && (
+                              <div className="space-y-2">
+                                <div className="flex items-center gap-3">
+                                  <input
+                                    type="color"
+                                    value={(activeLayer.textStyle.shadow?.color || '#000000').startsWith('#') ? activeLayer.textStyle.shadow.color : '#000000'}
+                                    onChange={(e) => updateTextLayer(l => ({
+                                      ...l,
+                                      textStyle: {
+                                        ...l.textStyle,
+                                        shadow: { ...l.textStyle.shadow, color: e.target.value }
+                                      }
+                                    }))}
+                                    className="w-7 h-7 rounded cursor-pointer bg-transparent"
+                                  />
+                                  <div className="flex-1 space-y-0.5">
+                                    <div className="flex justify-between text-[10px]">
+                                      <span className="text-slate-400">影の濃さ</span>
+                                      <span className="font-mono text-sky-300">{Math.round((activeLayer.textStyle.shadow?.opacity ?? 0.45) * 100)}%</span>
+                                    </div>
+                                    <input
+                                      type="range" min="0.05" max="1" step="0.05"
+                                      value={activeLayer.textStyle.shadow?.opacity ?? 0.45}
+                                      onChange={(e) => updateTextLayer(l => ({
+                                        ...l,
+                                        textStyle: {
+                                          ...l.textStyle,
+                                          shadow: { ...l.textStyle.shadow, opacity: Number(e.target.value) }
+                                        }
+                                      }))}
+                                      className="w-full accent-sky-400"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="flex justify-between text-[11px]">
+                                  <span className="text-slate-300">ぼかし量</span>
                                   <span className="font-mono text-sky-300">{activeLayer.textStyle.shadow?.blur || 0}px</span>
                                 </div>
                                 <input
@@ -9599,12 +9686,22 @@
 
                   {rightTab === 'shape' && (
                     <div className="space-y-4">
-                      {/* 新規手描き・ドラッグ描画ショートカット */}
-                      <div className="p-3 rounded-xl bg-gradient-to-r from-emerald-950/70 to-sky-950/60 border border-emerald-500/35 space-y-2.5">
+                      {/* 新規手描き・ドラッグ描画ショートカット（「描く」↔「描画終了」切替＆形状選択） */}
+                      <div className={`p-3 rounded-xl border space-y-2.5 transition ${
+                        activeTool === 'draw_shape'
+                          ? 'bg-emerald-950/80 border-emerald-400/70 shadow-md'
+                          : 'bg-gradient-to-r from-emerald-950/70 to-sky-950/60 border-emerald-500/35'
+                      }`}>
                         <div className="flex items-center justify-between gap-2">
                           <div>
-                            <div className="font-semibold text-emerald-200">キャンバス上に新規図形を描く</div>
-                            <div className="text-[10px] text-slate-300">手描き自由形や吹き出し・星をドラッグ作成</div>
+                            <div className="font-semibold text-emerald-200">
+                              {activeTool === 'draw_shape' ? '新規図形を描画中' : 'キャンバス上に新規図形を描く'}
+                            </div>
+                            <div className="text-[10px] text-slate-300">
+                              {activeTool === 'draw_shape'
+                                ? '下の形状を選び、キャンバス上をドラッグして描画'
+                                : '手描き自由形や吹き出し・星をドラッグ作成'}
+                            </div>
                           </div>
                           {activeTool === 'draw_shape' ? (
                             <button
@@ -9612,10 +9709,10 @@
                                 setActiveTool('move');
                                 showToast('図形の描画を終了しました');
                               }}
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 font-bold text-[11px] flex items-center gap-1 shrink-0 transition shadow-sm"
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] flex items-center gap-1 shrink-0 transition shadow-sm"
                             >
-                              <Check className="w-3.5 h-3.5 tarosa-keep-white" />
-                              <span className="tarosa-keep-white">描画終了</span>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>描画終了</span>
                             </button>
                           ) : (
                             <button
@@ -10906,14 +11003,13 @@
 
                       <button
                         onClick={handleMergeSelectedLayers}
-                        disabled={selectedLayerIds.length < 2}
-                        className="px-2 py-1 rounded bg-purple-600/30 hover:bg-purple-600/50 disabled:opacity-30 border border-purple-500/40 text-purple-200 font-medium flex items-center gap-1 transition"
-                        title="選択している複数のレイヤーを1枚の透過画像レイヤーに統合します"
-                      >
-                        <Combine className="w-3 h-3 text-purple-300" />
-                        <span>結合 ({selectedLayerIds.length})</span>
-                      </button>
-                    </div>
+                      disabled={selectedLayerIds.length < 2}
+                      className="px-2 py-1 rounded bg-purple-600/30 hover:bg-purple-600/50 disabled:opacity-30 border border-purple-500/40 text-purple-200 font-medium flex items-center gap-1 transition"
+                      title="選択している複数のレイヤーを1枚の透過画像レイヤーに統合します"
+                    >
+                      <Combine className="w-3 h-3 text-purple-300" />
+                      <span>選択を結合 ({selectedLayerIds.length})</span>
+                    </button>
                   </div>
 
                   {/* 整列・均等分布・指定距離配置パネル */}
@@ -11018,10 +11114,7 @@
                   )}
                 </div>
 
-                <div
-                  className="flex-1 overflow-y-auto p-2 space-y-1.5"
-                  style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}
-                >
+                <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
                   {layers.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-center p-4 text-slate-500 text-xs space-y-1.5">
                       <Layers className="w-6 h-6 text-slate-600" />
@@ -11348,6 +11441,7 @@
                     });
                   })()}
                 </div>
+                </div>
               </div>
             </aside>
           </div>
@@ -11560,45 +11654,6 @@
             </div>
           )}
 
-          {/* 操作マニュアル全画面オーバーレイ（ページ遷移しないため制作中の作品や画面状態が100%保持される） */}
-          {showManualModal && (
-            <div
-              className="fixed inset-0 z-50 flex flex-col bg-white"
-              style={{ height: '100dvh', maxHeight: '100dvh' }}
-            >
-              <div className="h-12 bg-slate-900 border-b border-pink-300/80 px-3 flex items-center justify-between gap-2 shrink-0 shadow-sm">
-                <button
-                  onClick={() => setShowManualModal(false)}
-                  className="tarosa-cta px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-md transition shrink-0"
-                >
-                  <span className="tarosa-keep-white">← アプリに戻る</span>
-                </button>
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200 truncate">
-                  <BookOpenIcon className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span className="truncate">たろさ -タイトルロゴ作成- 操作マニュアル</span>
-                </div>
-                <button
-                  onClick={() => setShowManualModal(false)}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs flex items-center gap-1 shrink-0 transition"
-                  title="操作マニュアルを閉じて作業画面に戻る"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  <span>閉じる</span>
-                </button>
-              </div>
-              <div
-                className="flex-1 min-h-0 w-full overflow-hidden bg-[#FFF7FA]"
-                style={{ WebkitOverflowScrolling: 'touch' }}
-              >
-                <iframe
-                  src="./manual.html?embedded=1"
-                  title="たろさ 操作マニュアル"
-                  className="w-full h-full border-0 block"
-                />
-              </div>
-            </div>
-          )}
-
           {/* ショートカット＆プロ向け操作ガイドモーダル */}
           {showShortcutsModal && (
             <div
@@ -11657,6 +11712,109 @@
               </div>
             </div>
           )}
+
+                    {/* 現在編集中のデータの保存確認モーダル（「サンプルで練習」「開く」時） */}
+          {pendingConfirmAction && (
+            <div
+              className="fixed inset-0 bg-black/55 backdrop-blur-sm flex items-center justify-center z-50 p-4"
+              onClick={() => setPendingConfirmAction(null)}
+            >
+              <div
+                className="bg-slate-900 border border-slate-700 rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-4 text-xs"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center gap-2 font-bold text-sm text-slate-100 border-b border-slate-800 pb-3">
+                  <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0" />
+                  <span>現在編集中のデータを保存しますか？</span>
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  {pendingConfirmAction === 'sample'
+                    ? '練習用サンプルを読み込むと、現在キャンバスにある編集内容は置き換わります。'
+                    : '別のプロジェクトファイルを開くと、現在キャンバスにある編集内容は置き換わります。'}
+                </p>
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    onClick={() => setPendingConfirmAction(null)}
+                    className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-medium transition"
+                  >
+                    キャンセル
+                  </button>
+                  <button
+                    onClick={() => {
+                      const action = pendingConfirmAction;
+                      setPendingConfirmAction(null);
+                      if (action === 'sample') {
+                        loadSampleProject();
+                      } else if (action === 'open') {
+                        projectFileInputRef.current?.click();
+                      }
+                    }}
+                    className="px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-semibold transition"
+                  >
+                    保存しない
+                  </button>
+                  <button
+                    onClick={() => {
+                      const action = pendingConfirmAction;
+                      setPendingConfirmAction(null);
+                      handleSaveProject();
+                      if (action === 'sample') {
+                        loadSampleProject();
+                      } else if (action === 'open') {
+                        setTimeout(() => projectFileInputRef.current?.click(), 150);
+                      }
+                    }}
+                    className="tarosa-cta px-3.5 py-2 rounded-xl font-bold transition"
+                  >
+                    <span className="tarosa-keep-white">保存する</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* キャンバスレイアウト（サイズ・DPI）設定モーダル */}
+
+          {/* 操作マニュアル全画面オーバーレイ（ページ遷移しないため制作中の作品や画面状態が100%保持される） */}
+          {showManualModal && (
+            <div
+              className="fixed inset-0 z-50 flex flex-col bg-white"
+              style={{ height: '100dvh', maxHeight: '100dvh' }}
+            >
+              <div className="h-12 bg-slate-900 border-b border-pink-300/80 px-3 flex items-center justify-between gap-2 shrink-0 shadow-sm">
+                <button
+                  onClick={() => setShowManualModal(false)}
+                  className="tarosa-cta px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-md transition shrink-0"
+                >
+                  <span className="tarosa-keep-white">← アプリに戻る</span>
+                </button>
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-200 truncate">
+                  <BookOpenIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="truncate">たろさ -タイトルロゴ作成- 操作マニュアル</span>
+                </div>
+                <button
+                  onClick={() => setShowManualModal(false)}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs flex items-center gap-1 shrink-0 transition"
+                  title="操作マニュアルを閉じて作業画面に戻る"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>閉じる</span>
+                </button>
+              </div>
+              <div
+                className="flex-1 min-h-0 w-full overflow-hidden bg-[#FFF7FA]"
+                style={{ WebkitOverflowScrolling: 'touch' }}
+              >
+                <iframe
+                  src="./manual.html?embedded=1"
+                  title="たろさ 操作マニュアル"
+                  className="w-full h-full border-0 block"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* ショートカット＆プロ向け操作ガイドモーダル */}
 
           {/* iPhone / iPad 向け保存プレビューモーダル（長押しで写真アプリ保存・共有シート・ダウンロード対応） */}
           {mobileSaveModal && (
@@ -11815,15 +11973,5 @@
     const root = ReactDOM.createRoot(document.getElementById('root'));
     root.render(<App />);
   </script>
-
-<script id="__vb_appearance_runtime">window.__vbAppearance=(function controller(doc){
-  let entries=[],queued=false;const applied=new Map(),identities=new WeakMap(),svgOriginals=new WeakMap();
-  const norm=value=>String(value||'').replace(/\s+/g,' ').trim();
-  function sig(node){const copy=node.cloneNode(true);for(const child of [copy,...copy.querySelectorAll('*')])for(const a of [...child.attributes])if(a.name==='style'||a.name.startsWith('data-vb-'))child.removeAttribute(a.name);return copy.outerHTML;}
-  function matches(node,entry){if(identities.get(node)?.key===entry.key&&entry.value!==undefined&&norm(node.textContent)===norm(entry.value))return true;if(entry.text!==undefined&&norm(node.textContent)!==entry.text)return false;if(entry.svg&&(svgOriginals.get(node)||sig(node))!==entry.svg)return false;return true;}
-  function apply(){queued=false;const wanted=new Set();for(const entry of entries){let nodes;try{nodes=doc.querySelectorAll(entry.ref);}catch{continue;}for(const root of nodes){if(root.closest('[data-vb-editor]')||!matches(root,entry))continue;if(entry.svg&&!svgOriginals.has(root))svgOriginals.set(root,entry.svg);const node=(entry.path||[]).reduce((parent,index)=>parent?.children[index],root);if(!node)continue;identities.set(node,entry);wanted.add(node);let base=applied.get(node);if(!base){base={styles:new Map(),attrs:new Map(),text:null};applied.set(node,base);}for(const [prop,value]of Object.entries(entry.styles||{})){if(!base.styles.has(prop))base.styles.set(prop,[node.style.getPropertyValue(prop),node.style.getPropertyPriority(prop)]);if(!value){if(node.style.getPropertyValue(prop))node.style.removeProperty(prop);}else if(node.style.getPropertyValue(prop)!==value||node.style.getPropertyPriority(prop)!=='important')node.style.setProperty(prop,value,'important');}for(const [name,value]of Object.entries(entry.attrs||{})){if(!base.attrs.has(name))base.attrs.set(name,node.getAttribute(name));if(value===null){if(node.hasAttribute(name))node.removeAttribute(name);}else if(node.getAttribute(name)!==value)node.setAttribute(name,value);}if(entry.value!==undefined&&!node.children.length){if(base.text===null)base.text=node.textContent;if(node.textContent!==entry.value)node.textContent=entry.value;base.lastText=entry.value;}}}for(const [node,base]of applied)if(!node.isConnected)applied.delete(node);else if(!wanted.has(node)){restore(node,base);applied.delete(node);identities.delete(node);}}
-  function restore(node,base){for(const [prop,[value,priority]]of base.styles)if(value)node.style.setProperty(prop,value,priority);else node.style.removeProperty(prop);for(const [name,value]of base.attrs)if(value===null)node.removeAttribute(name);else node.setAttribute(name,value);if(base.text!==null&&!node.children.length&&node.textContent===base.lastText)node.textContent=base.text;}
-  function reset(){for(const [node,base]of applied)restore(node,base);applied.clear();}
-  const observer=new doc.defaultView.MutationObserver(()=>{if(!queued){queued=true;queueMicrotask(apply);}});observer.observe(doc.documentElement,{subtree:true,childList:true,attributes:true,characterData:true});
-  return {set(value){reset();entries=value||[];apply();},refresh:apply,identity:node=>identities.get(node),dispose(){observer.disconnect();reset();}};
- })(document);window.__vbAppearance.set(JSON.parse(document.getElementById("__vb_appearance").textContent));</script></body></html>
+</body>
+</html>
