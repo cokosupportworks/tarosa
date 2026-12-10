@@ -2886,6 +2886,99 @@
       }
     };
 
+    // 画像ファイル（PNG pHYs / JPEG JFIF・EXIF）から元のDPI解像度を読み取るヘルパー
+    const extractImageDpiFromArrayBuffer = (buf) => {
+      try {
+        if (!buf || buf.byteLength < 16) return null;
+        const view = new DataView(buf);
+        // 1. PNG (89 50 4E 47) の pHYs チャンク解析
+        if (view.getUint32(0) === 0x89504E47) {
+          let offset = 8;
+          while (offset + 12 <= buf.byteLength) {
+            const len = view.getUint32(offset);
+            const type = view.getUint32(offset + 4);
+            if (type === 0x70485973 && len >= 9 && offset + 8 + len <= buf.byteLength) { // 'pHYs'
+              const ppuX = view.getUint32(offset + 8);
+              const unit = view.getUint8(offset + 16);
+              if (unit === 1 && ppuX > 0) {
+                const dpi = Math.round(ppuX * 0.0254);
+                if (dpi >= 36 && dpi <= 2400) return dpi;
+              }
+              break;
+            }
+            if (type === 0x49444154 || type === 0x49454E44) break; // IDAT / IEND
+            offset += 12 + len;
+          }
+          return null;
+        }
+        // 2. JPEG (FF D8) の APP0 (JFIF) / APP1 (EXIF) 解析
+        if (view.getUint16(0) === 0xFFD8) {
+          let offset = 2;
+          let jfifDpi = null;
+          while (offset + 4 <= buf.byteLength) {
+            if (view.getUint8(offset) !== 0xFF) break;
+            const marker = view.getUint8(offset + 1);
+            if (marker === 0xDA || marker === 0xD9) break; // SOS / EOI
+            const segLen = view.getUint16(offset + 2);
+            if (segLen < 2 || offset + 2 + segLen > buf.byteLength) break;
+            // APP0 JFIF
+            if (marker === 0xE0 && segLen >= 16) {
+              const isJfif = view.getUint32(offset + 4) === 0x4A464946 && view.getUint8(offset + 8) === 0;
+              if (isJfif) {
+                const units = view.getUint8(offset + 11);
+                const xDen = view.getUint16(offset + 12);
+                if (units === 1 && xDen >= 36 && xDen <= 2400) jfifDpi = xDen;
+                else if (units === 2 && xDen > 0) {
+                  const dpi = Math.round(xDen * 2.54);
+                  if (dpi >= 36 && dpi <= 2400) jfifDpi = dpi;
+                }
+              }
+            }
+            // APP1 EXIF
+            if (marker === 0xE1 && segLen >= 16) {
+              const isExif = view.getUint32(offset + 4) === 0x45786966 && view.getUint16(offset + 8) === 0;
+              if (isExif) {
+                const tiffStart = offset + 10;
+                const endian = view.getUint16(tiffStart);
+                const le = endian === 0x4949;
+                if (le || endian === 0x4D4D) {
+                  const ifdOffset = view.getUint32(tiffStart + 4, le);
+                  const ifdStart = tiffStart + ifdOffset;
+                  if (ifdStart + 2 <= buf.byteLength) {
+                    const count = view.getUint16(ifdStart, le);
+                    let xRes = null;
+                    let resUnit = 2; // 2=inch(dpi), 3=cm
+                    for (let i = 0; i < count; i++) {
+                      const entry = ifdStart + 2 + i * 12;
+                      if (entry + 12 > buf.byteLength) break;
+                      const tag = view.getUint16(entry, le);
+                      if (tag === 0x011A) { // XResolution (RATIONAL)
+                        const valOff = tiffStart + view.getUint32(entry + 8, le);
+                        if (valOff + 8 <= buf.byteLength) {
+                          const num = view.getUint32(valOff, le);
+                          const den = view.getUint32(valOff + 4, le);
+                          if (den > 0) xRes = num / den;
+                        }
+                      } else if (tag === 0x0128) { // ResolutionUnit
+                        resUnit = view.getUint16(entry + 8, le);
+                      }
+                    }
+                    if (xRes && xRes > 0) {
+                      const dpi = Math.round(resUnit === 3 ? xRes * 2.54 : xRes);
+                      if (dpi >= 36 && dpi <= 2400) return dpi;
+                    }
+                  }
+                }
+              }
+            }
+            offset += 2 + segLen;
+          }
+          return jfifDpi;
+        }
+      } catch (_) {}
+      return null;
+    };
+
     // レイヤーのX/Y拡大率（アスペクト比個別変更対応）を取得するヘルパー
     const getLayerScale = (l) => ({
       sx: l?.scaleX ?? l?.scale ?? 1,
@@ -3593,6 +3686,7 @@
       const [dragOverLayerId, setDragOverLayerId] = useState(null);
       const [sliderDraggingLayerId, setSliderDraggingLayerId] = useState(null);
       const [mobileSaveModal, setMobileSaveModal] = useState(null); // { type: 'image'|'project', filename, dataUrl, blob, title }
+      const [imageCanvasFitPrompt, setImageCanvasFitPrompt] = useState(null); // { layerId, name, width, height, dpi }
       const touchDragRef = useRef({ active: false, sourceKey: null });
       const groupSliderRef = useRef(null);
       const lastEditedAxisRef = useRef('x'); // 'x' | 'y'（比率戻すで直前に調整した側を基準にする）
@@ -4671,12 +4765,14 @@
                 e.preventDefault();
                 const blob = items[i].getAsFile();
                 if (!blob) continue;
+                const dpiPromise = blob.arrayBuffer ? blob.arrayBuffer().then(extractImageDpiFromArrayBuffer).catch(() => null) : Promise.resolve(null);
                 const reader = new FileReader();
                 reader.onload = (ev) => {
                   const img = new Image();
-                  img.onload = () => {
+                  img.onload = async () => {
+                    const detectedDpi = await dpiPromise;
                     stateRef.current.pushHistoryState();
-                    const maxDim = 1100;
+                    const maxDim = 4096;
                     let w = img.width, h = img.height;
                     if (w > maxDim || h > maxDim) {
                       if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
@@ -4717,6 +4813,15 @@
                     setSelectedLayerIds([newLayer.id]);
                     setRightTab('cutout');
                     showToast('クリップボードの画像を新規レイヤーとして貼り付けました！');
+                    if (w !== cs.width || h !== cs.height || (detectedDpi && detectedDpi !== canvasDpi)) {
+                      setImageCanvasFitPrompt({
+                        layerId: newLayer.id,
+                        name: newLayer.name,
+                        width: w,
+                        height: h,
+                        dpi: detectedDpi
+                      });
+                    }
                   };
                   img.src = ev.target.result;
                 };
@@ -6252,11 +6357,13 @@
         pushHistoryState();
 
         files.forEach((file, idx) => {
+          const dpiPromise = file.arrayBuffer ? file.arrayBuffer().then(extractImageDpiFromArrayBuffer).catch(() => null) : Promise.resolve(null);
           const reader = new FileReader();
           reader.onload = (ev) => {
             const img = new Image();
-            img.onload = () => {
-              const maxDim = 1100;
+            img.onload = async () => {
+              const detectedDpi = await dpiPromise;
+              const maxDim = 4096;
               let w = img.width, h = img.height;
               if (w > maxDim || h > maxDim) {
                 if (w > h) { h = Math.round((h * maxDim) / w); w = maxDim; }
@@ -6298,6 +6405,16 @@
               setActiveLayerId(newLayer.id);
               setSelectedLayerIds([newLayer.id]);
               setRightTab('cutout');
+              // 先頭画像のサイズや解像度が現在のキャンバス設定と異なる場合、自動で合わせるか確認
+              if (idx === 0 && (w !== canvasSize.width || h !== canvasSize.height || (detectedDpi && detectedDpi !== canvasDpi))) {
+                setImageCanvasFitPrompt({
+                  layerId: newLayer.id,
+                  name: newLayer.name,
+                  width: w,
+                  height: h,
+                  dpi: detectedDpi
+                });
+              }
               showToast(`画像「${newLayer.name}」を新規レイヤーとして読み込みました！`);
             };
             img.src = ev.target.result;
@@ -9361,93 +9478,6 @@
                             )}
                           </div>
 
-                          <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
-                            <div className="font-semibold text-slate-200">多重フチどり（外側→内側）</div>
-                            {activeLayer.textStyle.strokes.map((st, idx) => (
-                              <div key={idx} className="flex items-center gap-2">
-                                <span className="text-[11px] text-slate-400 w-12">フチ {idx + 1}</span>
-                                <input
-                                  type="color"
-                                  value={st.color}
-                                  onChange={(e) => updateTextLayer(l => {
-                                    const nextStrokes = [...l.textStyle.strokes];
-                                    nextStrokes[idx] = { ...nextStrokes[idx], color: e.target.value };
-                                    return { ...l, textStyle: { ...l.textStyle, strokes: nextStrokes } };
-                                  })}
-                                  className="w-7 h-7 rounded cursor-pointer bg-transparent"
-                                />
-                                <input
-                                  type="range" min="0" max="24"
-                                  value={st.width}
-                                  onChange={(e) => updateTextLayer(l => {
-                                    const nextStrokes = [...l.textStyle.strokes];
-                                    nextStrokes[idx] = { ...nextStrokes[idx], width: Number(e.target.value) };
-                                    return { ...l, textStyle: { ...l.textStyle, strokes: nextStrokes } };
-                                  })}
-                                  className="flex-1 accent-amber-400"
-                                />
-                                <span className="font-mono text-[11px] w-8 text-right">{st.width}px</span>
-                              </div>
-                            ))}
-                          </div>
-
-                          <div className="p-3.5 rounded-xl bg-slate-800/50 border border-slate-700/80 space-y-3">
-                            <div className="flex items-center justify-between">
-                              <span className="font-semibold text-slate-200">ドロップシャドウ＆光彩</span>
-                              <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={!!activeLayer.textStyle.shadow?.enabled}
-                                  onChange={(e) => updateTextLayer(l => ({
-                                    ...l,
-                                    textStyle: {
-                                      ...l.textStyle,
-                                      shadow: { ...l.textStyle.shadow, enabled: e.target.checked }
-                                    }
-                                  }))}
-                                  className="rounded accent-sky-400"
-                                />
-                                <span className="text-slate-300">有効</span>
-                              </label>
-                            </div>
-
-                            {activeLayer.textStyle.shadow?.enabled && (
-                              <div className="space-y-2">
-                                <div className="flex items-center gap-3">
-                                  <input
-                                    type="color"
-                                    value={(activeLayer.textStyle.shadow?.color || '#000000').startsWith('#') ? activeLayer.textStyle.shadow.color : '#000000'}
-                                    onChange={(e) => updateTextLayer(l => ({
-                                      ...l,
-                                      textStyle: {
-                                        ...l.textStyle,
-                                        shadow: { ...l.textStyle.shadow, color: e.target.value }
-                                      }
-                                    }))}
-                                    className="w-7 h-7 rounded cursor-pointer bg-transparent"
-                                  />
-                                  <div className="flex-1 space-y-0.5">
-                                    <div className="flex justify-between text-[10px]">
-                                      <span className="text-slate-400">影の濃さ</span>
-                                      <span className="font-mono text-sky-300">{Math.round((activeLayer.textStyle.shadow?.opacity ?? 0.45) * 100)}%</span>
-                                    </div>
-                                    <input
-                                      type="range" min="0.05" max="1" step="0.05"
-                                      value={activeLayer.textStyle.shadow?.opacity ?? 0.45}
-                                      onChange={(e) => updateTextLayer(l => ({
-                                        ...l,
-                                        textStyle: {
-                                          ...l.textStyle,
-                                          shadow: { ...l.textStyle.shadow, opacity: Number(e.target.value) }
-                                        }
-                                      }))}
-                                      className="w-full accent-sky-400"
-                                    />
-                                  </div>
-                                </div>
-
-                                <div className="flex justify-between text-[11px]">
-                                  <span className="text-slate-300">ぼかし量</span>
                                   <span className="font-mono text-sky-300">{activeLayer.textStyle.shadow?.blur || 0}px</span>
                                 </div>
                                 <input
@@ -11696,6 +11726,82 @@
                     className="py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition whitespace-nowrap"
                   >
                     ファイル保存
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 画像読み込み時のキャンバスサイズ・解像度自動合わせ確認モーダル */}
+          {imageCanvasFitPrompt && (
+            <div
+              className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+              onClick={() => setImageCanvasFitPrompt(null)}
+            >
+              <div
+                className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4 text-xs"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="font-bold text-sm text-slate-100 border-b border-slate-800 pb-2.5">
+                  キャンバス設定を読み込んだ画像に合わせますか？
+                </div>
+
+                <div className="space-y-2 text-[11px] text-slate-300 leading-relaxed">
+                  <p>
+                    読み込んだ画像のサイズや解像度が、現在のキャンバス設定と異なっています。キャンバスを画像に合わせると、<strong>元の画質を劣化させずにそのままの解像度で書き出せます</strong>。
+                  </p>
+                  <div className="p-3 rounded-xl bg-slate-800/60 border border-slate-700/80 space-y-1.5 font-mono text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">読み込んだ画像：</span>
+                      <span className="text-sky-300 font-bold">
+                        {imageCanvasFitPrompt.width} × {imageCanvasFitPrompt.height} px
+                        {imageCanvasFitPrompt.dpi ? ` / ${imageCanvasFitPrompt.dpi} dpi` : ''}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">現在のキャンバス：</span>
+                      <span className="text-slate-200">
+                        {canvasSize.width} × {canvasSize.height} px / {canvasDpi} dpi
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    onClick={() => {
+                      const { layerId, width: w, height: h, dpi } = imageCanvasFitPrompt;
+                      const nextDpi = dpi || canvasDpi;
+                      setCanvasSize({ width: w, height: h });
+                      setCanvasDpi(nextDpi);
+                      setLayers(prev => prev.map(l => (
+                        l.id === layerId
+                          ? { ...l, x: w / 2, y: h / 2, scale: 1, scaleX: 1, scaleY: 1 }
+                          : l
+                      )));
+                      // 画面内に収まる見やすい倍率へ自動調整
+                      const area = canvasScrollRef.current;
+                      if (area) {
+                        const availW = Math.max(240, area.clientWidth - 96);
+                        const availH = Math.max(200, area.clientHeight - 130);
+                        const fitZ = Math.max(0.15, Math.min(1, Math.min(availW / w, availH / h)));
+                        setZoom(Number(fitZ.toFixed(2)));
+                      } else {
+                        setZoom(Number(Math.max(0.2, Math.min(1, Math.min(760 / w, 520 / h))).toFixed(2)));
+                      }
+                      setPanOffset({ x: 0, y: 0 });
+                      setImageCanvasFitPrompt(null);
+                      showToast(`キャンバス設定を ${w}×${h}px / ${nextDpi}dpi に合わせ、画像を原寸配置しました！`);
+                    }}
+                    className="py-2 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-white font-semibold transition whitespace-nowrap"
+                  >
+                    変更する
+                  </button>
+                  <button
+                    onClick={() => setImageCanvasFitPrompt(null)}
+                    className="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition whitespace-nowrap"
+                  >
+                    今のままにする
                   </button>
                 </div>
               </div>
